@@ -86,6 +86,8 @@ using Vertex = uint32_t;
     SearchResult sequential(const Graph&, Vertex, Vertex);
     SearchResult bidirectional(const Graph&, Vertex, Vertex);
     SearchResult bidirectional_parallel(const Graph&, Vertex, Vertex);
+    // V4: Bidirectional HDA* (threads split into a forward and a backward HDA* group)
+    SearchResult bidirectional_hda(const Graph& g, Vertex s, Vertex t, const Config& config);
     SearchResult shared_queue(const Graph&, Vertex, Vertex, const Config&);
     SearchResult hda(const Graph&, Vertex, Vertex, const Config&);
     SearchResult dijkstra(const Graph&, Vertex, Vertex);

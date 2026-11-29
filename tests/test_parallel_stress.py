@@ -36,6 +36,7 @@ def main():
                     for policy in ('mixed','mod','zobrist','abstract','azobrist'):
                         for batch,interval in ((1,1),(4,8),(16,32)):
                             modes.append(('hda',p,policy,batch,interval))
+                            if p>=2:modes.append(('bidir_hda',p,policy,batch,interval))
                 for algorithm,p,policy,batch,interval in modes:
                     cmd=[str(EXE),'--algorithm',algorithm,'--nodes',str(nodes),'--edges',str(edges),
                          '--start',str(s),'--goal',str(t),'--verify','1',

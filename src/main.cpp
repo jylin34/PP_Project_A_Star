@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
             if (key == "--help" || key == "-h") {
-                std::cout << "Usage: parallel_astar --algorithm dijkstra|sequential|bidirectional|bidir_parallel|shared|hda "
+                std::cout << "Usage: parallel_astar --algorithm dijkstra|sequential|bidirectional|bidir_parallel|shared|hda|bidir_hda "
                              "[--grid N --seed N --density D | --nodes nodes.csv --edges edges.csv] "
                              "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1]\n";
                 return 0;
@@ -143,6 +143,9 @@ int main(int argc, char** argv) {
         else if (algorithm == "hda") {
             r = astar::hda(graph, s, t, cfg);
         } 
+        else if (algorithm == "bidir_hda") {
+            r = astar::bidirectional_hda(graph, s, t, cfg);
+        } 
         else {
             throw std::runtime_error("unknown algorithm: " + algorithm);
         }
@@ -179,7 +182,8 @@ int main(int argc, char** argv) {
         }
         double balance_assigned = (r.stats.assigned && nworker > 0) ? most_assigned / (r.stats.assigned / nworker) : 1;
 
-        double balance = algorithm == "hda" ? balance_assigned : balance_expanded;
+        bool hashed = algorithm == "hda" || algorithm == "bidir_hda";
+        double balance = hashed ? balance_assigned : balance_expanded;
         double co = r.stats.generated ? double(r.stats.remote) / r.stats.generated : 0;
 
         // Heuristic time with timer overhead removed (0 when not profiling).
@@ -191,8 +195,8 @@ int main(int argc, char** argv) {
 
         // ---- Print JSON ----
         std::cout << "{\"algorithm\":\"" << algorithm << "\""
-                  << ",\"threads\":" << (algorithm == "shared" || algorithm == "hda" ? cfg.threads : algorithm == "bidir_parallel" ? 2 : 1)
-                  << ",\"hash\":\"" << (algorithm == "hda" ? cfg.hash : "-") << "\""
+                  << ",\"threads\":" << (algorithm == "shared" || hashed ? cfg.threads : algorithm == "bidir_parallel" ? 2 : 1)
+                  << ",\"hash\":\"" << (hashed ? cfg.hash : "-") << "\""
                   << ",\"tile\":" << cfg.tile
                   << ",\"batch\":" << cfg.batch
                   << ",\"flush_interval\":" << cfg.flush_interval

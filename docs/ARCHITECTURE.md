@@ -106,3 +106,13 @@ Local Open/State Tables are never locked across owners. `incumbent` is an atomic
 | azobrist | coarse key(x/tile) XOR coarse key(y/tile) | domain-adapted AZH |
 
 This paper-inspired spatial abstraction is a new design for grid/road vertices, not a claim of bit-for-bit reproduction of the author's 15-puzzle or planning-specific feature encodings.
+
+## V4: Bidirectional HDA* (`bidir_hda`)
+
+`src/parallel.cpp`, `bidirectional_hda()`. Needs P ≥ 2.
+
+- Threads split into a forward group (⌈P/2⌉, `graph.adj`, toward t) and a backward group (⌊P/2⌋, `graph.reverse`, toward s).
+- Inside each group: same as V3 (owner = hash(v) mod group size, inboxes, batching, work credits).
+- `gF[v]` / `gB[v]` are global `atomic<double>`, written only by v's owner in that direction. After each write the owner reads the other direction's g (seq_cst, like V1-P), so meetings are never missed; U / meeting are guarded by a mutex.
+- Pruning: entries with f ≥ U are dropped. Termination: when either group has no outstanding work, every vertex that could still improve U in that direction is done, so U is optimal and all workers stop.
+- Path: forward parents s → meeting + backward parents meeting → t; cost recomputed from real edges.

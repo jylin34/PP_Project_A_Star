@@ -98,6 +98,8 @@ def variant_modes(args):
         modes.append(('shared', p, '-'))
         for h in args.hash_policies:
             modes.append(('hda', p, h))
+            if p >= 2:  # needs one forward and one backward worker
+                modes.append(('bidir_hda', p, h))
     return modes
 
 
@@ -109,7 +111,7 @@ def run_one(job, mode, repetition, args):
            '--prune', '1' if args.prune else '0',
            '--profile-heuristic', '1' if args.profile_heuristic else '0',
            '--tile', str(args.tile), '--batch', str(args.batch), '--flush-interval', str(args.flush_interval)] + job['graph_options']
-    if alg == 'hda':
+    if alg in ('hda', 'bidir_hda'):
         cmd += ['--hash', policy]
     try:
         output = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
@@ -139,14 +141,19 @@ def write_csv(path, rows):
 
 
 # Algorithms whose P=1 scaling baseline is a different (single-thread) algorithm.
-SCALING_BASE = {'bidir_parallel': 'bidirectional'}
+# Algorithms whose P=1 reference is another algorithm (hash '-').
+SCALING_BASE = {'bidir_parallel': 'bidirectional', 'bidir_hda': 'bidirectional'}
 
 
-def summarize(rows, out_dir):
+def summarize(rows, out_dir, aggregate='mean'):
+    # Repeats of one query -> median (removes timing noise).
+    # Across queries -> mean (default) or median, chosen by --aggregate.
+    combine = (lambda v: statistics.fmean(v) if v else None) if aggregate == 'mean' else med
     # Establish baseline for EACH query before aggregating across unrelated queries.
     groups = {}
     for r in rows:
-        key = (r['dataset'], r['query_id'], r['algorithm'], r['threads'], r['hash'])
+        # int(): rows read back from runs.csv (--resume) hold threads as strings.
+        key = (r['dataset'], str(r['query_id']), r['algorithm'], int(r['threads']), r['hash'])
         groups.setdefault(key, []).append(r)
     baseline = {}
     for (dataset, query, algorithm, p, policy), data in groups.items():
@@ -161,7 +168,8 @@ def summarize(rows, out_dir):
         b_time, b_exp = baseline[(dataset, query)]
         m_time = opt_median(data, 'time_ms')
         m_exp = opt_median(data, 'expanded_nodes')
-        p1 = scaling.get((dataset, query, SCALING_BASE.get(algorithm, algorithm), policy))
+        base = SCALING_BASE.get(algorithm)
+        p1 = scaling.get((dataset, query, base, '-') if base else (dataset, query, algorithm, policy))
         per_query.append({
             'dataset': dataset, 'family': data[0]['dataset_family'], 'query_id': query,
             'algorithm': algorithm, 'threads': p, 'hash': policy,
@@ -195,7 +203,8 @@ def summarize(rows, out_dir):
                        'median_remote_batches', 'communication_overhead', 'load_balance', 'load_balance_expanded', 'median_assigned',
                        'heuristic_calls', 'heuristic_ms', 'heuristic_share',
                        'search_overhead', 'speedup_vs_sequential', 'scaling_speedup', 'scaling_efficiency'):
-            item[metric] = opt_median(data, metric)
+            vals = [float(r[metric]) for r in data if r.get(metric) is not None and r.get(metric) != '']
+            item[metric] = combine(vals)
         summary.append(item)
     write_csv(out_dir / 'summary.csv', summary)
     return summary
@@ -236,6 +245,8 @@ def main():
     parser.add_argument('--no-shuffle', action='store_true')
     parser.add_argument('--profile-heuristic', action='store_true',
                         help='time every heuristic() call (adds timer overhead; run as a separate experiment)')
+    parser.add_argument('--aggregate', choices=['mean','median'], default='mean',
+                        help='how to combine per-query values in summary.csv (repeats always use median)')
     parser.add_argument('--resume', action='store_true', help='reuse validated runs.csv after an interruption; reject changed config/input')
     args = parser.parse_args()
     if not EXE.is_file(): parser.error('missing executable: run ./run_all.sh first')
@@ -257,7 +268,7 @@ def main():
     signature = {
         'parameters': {k:(str(v) if isinstance(v,Path) else v)
                        for k,v in vars(args).items()
-                       if k not in ('out','resume','no_plots','timeout','no_shuffle')},
+                       if k not in ('out','resume','no_plots','timeout','no_shuffle','aggregate')},
         'binary_sha256': sha256(EXE),
         'nodes_sha256': sha256(args.nodes) if args.dataset!='grid' else None,
         'edges_sha256': sha256(args.edges) if args.dataset!='grid' else None,
@@ -299,7 +310,7 @@ def main():
             rows.append(row);seen.add(key)
     if len(rows)!=len(jobs):
         raise RuntimeError(f'incomplete run matrix: {len(rows)} of {len(jobs)}')
-    summary = summarize(rows, args.out)
+    summary = summarize(rows, args.out, args.aggregate)
     try:
         git = subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,text=True,capture_output=True)
         revision = git.stdout.strip() if git.returncode==0 else None
@@ -312,7 +323,7 @@ def main():
         'total_runs': len(rows), 'distinct_queries': len(tasks),
         'dataset': args.dataset, 'grid_sizes': args.sizes, 'seeds': args.seeds,
         'grid_density': args.density, 'threads': args.threads, 'hash_policies': args.hash_policies,
-        'tile': args.tile, 'batch': args.batch, 'flush_interval': args.flush_interval, 'repeats': args.repeats,
+        'aggregate': args.aggregate, 'tile': args.tile, 'batch': args.batch, 'flush_interval': args.flush_interval, 'repeats': args.repeats,
         'verify_each_run': args.verify, 'pruning': args.prune,
         'nodes_sha256': sha256(args.nodes) if args.dataset != 'grid' else None,
         'edges_sha256': sha256(args.edges) if args.dataset != 'grid' else None,
@@ -322,8 +333,8 @@ def main():
             'SO': 'expanded_parallel / expanded_sequential - 1 (same query)',
             'LB': 'for HDA*: max owner-assigned candidate nodes / mean owner-assigned candidate nodes; for Shared-Queue: expansion imbalance',
             'LB_expanded': 'max worker expansions / mean worker expansions',
-            'scaling_speedup': 'median same-algorithm P=1 time / median P-thread time, per-query then median',
-            'speedup_vs_sequential': 'median sequential time / median algorithm time, per-query then median',
+            'scaling_speedup': 'median same-algorithm P=1 time / median P-thread time, per-query then mean (or median with --aggregate median)',
+            'speedup_vs_sequential': 'median sequential time / median algorithm time, per-query then mean (or median with --aggregate median)',
             'time_ms': 'wall-clock duration inside search method; includes thread creation and join, excludes graph I/O and verification',
         },
     }

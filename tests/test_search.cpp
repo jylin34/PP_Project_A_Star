@@ -15,6 +15,7 @@ void check(const astar::Graph& graph,astar::Vertex s,astar::Vertex t){
         for(auto hash : {"mod","mixed","zobrist","abstract","azobrist"}){
             config.hash=hash;config.batch=4;config.tile=4;
             variants.push_back(astar::hda(graph,s,t,config));
+            if(n>=2)variants.push_back(astar::bidirectional_hda(graph,s,t,config));
         }
     }
     for(const auto& r:variants){
@@ -34,7 +35,7 @@ int main(){
                 check(g,pair.first,pair.second);++count;
             }
         }
-        std::cout<<"PASS "<<count<<" grid test configurations x 21 variants = "<<(count*21)<<" validations\n";
+        std::cout<<"PASS "<<count<<" grid test configurations x 31 variants = "<<(count*31)<<" validations\n";
     }catch(const std::exception& ex){std::cerr<<"FAIL "<<ex.what()<<"\n";return 1;}
     return 0;
 }

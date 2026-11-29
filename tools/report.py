@@ -20,13 +20,13 @@ def main():
         '',
         '> This document is generated automatically from `summary.csv`. These results do not constitute a proven speedup or published replication of the cited HDA* work.',
         '',
-        'The reported median of speedup ratios is computed **per query before aggregation**. Search timing includes pthread creation/join but excludes graph loading and reference verification.',
+        'Speedup ratios are computed **per query first, then averaged across queries** (median of repeats within a query). Search timing includes pthread creation/join but excludes graph loading and reference verification.',
         '',
     ]
     datasets=sorted({row['dataset'] for row in rows})
     for name in datasets:
         parts.extend(['## '+name,'',
-            '| Algorithm | P | Hash | Median ms | Speedup vs seq | Scaling S(P) | Expansions | CO | SO | LB |',
+            '| Algorithm | P | Hash | Mean ms | Speedup vs seq | Scaling S(P) | Expansions | CO | SO | LB |',
             '|:--|--:|:--|--:|--:|--:|--:|--:|--:|--:|'])
         for row in [r for r in rows if r['dataset']==name]:
             parts.append('| '+ ' | '.join([

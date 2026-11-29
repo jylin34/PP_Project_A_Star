@@ -2,6 +2,7 @@
 // V2: Shared-Queue A*
 // V3: HDA*
 // 2 threads bidirectional
+// V4: Bidirectional HDA*
 
 #include "astar.hpp"
 
@@ -98,11 +99,14 @@ namespace astar {
             return mix64(uint64_t(x) ^ salt);
         }
 
+        // 4 種 hash function 寫在這
         int owner(const Graph& graph, Vertex v, const Config& conf) {
             if (conf.hash == "mod") {
                 return int(v % uint32_t(conf.threads));
             }
             if (conf.hash == "mixed") {
+                // mix64(v) 先把 vertex 編號打亂
+                // mixed 會讓點分配的很平均，但完全不管位置，鄰居幾乎都在別的 thread，所以 Communication Overhead 最高
                 return int(mix64(v) % uint64_t(conf.threads));
             }
 
@@ -110,6 +114,9 @@ namespace astar {
             int64_t x = p.x, y = p.y;
             if (conf.hash == "abstract" || conf.hash == "azobrist") {
                 // Floor division supports negative coordinates too.
+                // abstract 先把座標切成大約 100 m 的格子，再把格子的 x, y 混成一個 hash，同一格的點歸一的 thread，通訊量最少
+                // azobrist 先切成格字，在用 zobrist 的 XOR，通訊量一一樣少
+                // 這兩個都是同一格的 都在同一個 thread 做
                 auto floordiv = [](int64_t value, int64_t div) {
                     return value >= 0 ? value / div : -((-value + div - 1) / div);
                 };
@@ -119,11 +126,12 @@ namespace astar {
 
             uint64_t h = 0;
             if (conf.hash == "abstract") {
+                // abstract 會在比 azobrist 多打散一次
                 h = mix64(coord_key(x, 0x51ULL) ^ coord_key(y, 0x92ULL));
             } 
             else {
-                // Zobrist-style XOR over independently seeded coordinate features.
-                // Using projected/coarse features yields our graph-specific AZH variant.
+                // Zobrist 用每個點自己的座標 (hash(x) XOR hash(y)) % P
+                // 用到座標，但每個點各自打散，鄰居仍常被分開，通訊中等
                 h = coord_key(x, 0x85d6ULL) ^ coord_key(y, 0x721aULL);
             }
             return int(h % uint64_t(conf.threads));
@@ -174,6 +182,53 @@ namespace astar {
                 config.hash != "abstract" && config.hash != "azobrist") {
                 throw std::runtime_error("unknown hash policy");
             }
+        }
+
+        // Rebuild s -> meeting (forward parents) + meeting -> t (backward parents).
+        // Parent chains may have improved after U was recorded, so the reported
+        // cost is recomputed from the real edges of the returned path.
+        void build_bidirectional_path(const Graph& graph, Vertex s, Vertex t, Vertex meeting,
+                                      const std::vector<Vertex>& forward_parent,
+                                      const std::vector<Vertex>& backward_parent, SearchResult& result) {
+            if (meeting == NONE) {
+                return;
+            }
+            std::vector<Vertex> path;
+            Vertex v = meeting;
+            for (size_t i = 0; i <= graph.size() && v != NONE; ++i) {
+                path.push_back(v);
+                if (v == s) {
+                    break;
+                }
+                v = forward_parent[v];
+            }
+            std::reverse(path.begin(), path.end());
+
+            v = meeting;
+            for (size_t i = 0; i <= graph.size() && v != t; ++i) {
+                v = backward_parent[v];
+                if (v == NONE) {
+                    break;
+                }
+                path.push_back(v);
+            }
+
+            if (path.empty() || path.front() != s || path.back() != t) {
+                return;
+            }
+            double cost = 0;
+            for (size_t i = 1; i < path.size(); ++i) {
+                double w = INF;
+                for (const auto& edge : graph.adj[path[i - 1]]) {
+                    if (edge.to == path[i]) {
+                        w = std::min(w, edge.cost);
+                    }
+                }
+                cost += w;
+            }
+            result.found = true;
+            result.cost = cost;
+            result.path = std::move(path);
         }
 
     }  // namespace
@@ -819,51 +874,338 @@ namespace astar {
             pthread_join(thread, nullptr);
         }
 
-        // Reconstruct s -> meeting (forward parents) + meeting -> t (backward parents).
-        Vertex meeting = shared.meeting;
-        if (meeting != NONE) {
-            std::vector<Vertex> path;
-            Vertex v = meeting;
-            for (size_t i = 0; i <= graph.size() && v != NONE; ++i) {
-                path.push_back(v);
-                if (v == s) {
-                    break;
-                }
-                v = shared.forward.parent[v];
-            }
-            std::reverse(path.begin(), path.end());
-
-            v = meeting;
-            for (size_t i = 0; i <= graph.size() && v != t; ++i) {
-                v = shared.backward.parent[v];
-                if (v == NONE) {
-                    break;
-                }
-                path.push_back(v);
-            }
-
-            if (!path.empty() && path.front() == s && path.back() == t) {
-                // Parent chains may have improved after U was recorded:
-                // report the actual cost of the returned path.
-                double cost = 0;
-                for (size_t i = 1; i < path.size(); ++i) {
-                    double w = INF;
-                    for (const auto& edge : graph.adj[path[i - 1]]) {
-                        if (edge.to == path[i]) {
-                            w = std::min(w, edge.cost);
-                        }
-                    }
-                    cost += w;
-                }
-                result.found = true;
-                result.cost = cost;
-                result.path = std::move(path);
-            }
-        }
+        build_bidirectional_path(graph, s, t, shared.meeting, shared.forward.parent, shared.backward.parent, result);
 
         aggregate(result, {shared.forward.stats, shared.backward.stats});
         result.stats.forward_expanded = shared.forward.stats.expanded;
         result.stats.backward_expanded = shared.backward.stats.expanded;
+        end_heuristic_profile(result.stats);
+        result.time_ms = ms(Clock::now() - begin);
+        return result;
+    }
+
+    // ============================================================================
+    // V4: Bidirectional HDA*
+    // ============================================================================
+    //
+    // Threads are split into two groups: a forward group searching s -> t on
+    // graph.adj and a backward group searching t -> s on graph.reverse. Inside a
+    // group, vertices are distributed exactly like HDA* (owner = hash(v) mod group
+    // size), with per-worker inboxes, sender-side batching and work credits.
+    //
+    // Shared between the groups:
+    //   - g values (atomic): gF[v] / gB[v] are written only by v's owner in that
+    //     direction, read by the other direction to detect meetings
+    //   - U / meeting (mutex) and bound (atomic copy of U)
+    //
+    // Pruning: entries with f >= U are discarded. Termination: once EITHER group
+    // has no outstanding work, every vertex that could still improve U in that
+    // direction has been processed, so U is optimal and all workers stop.
+
+    SearchResult bidirectional_hda(const Graph& graph, Vertex s, Vertex t, const Config& config) {
+        check_config(graph, s, t, config);
+        if (config.threads < 2) {
+            throw std::runtime_error("bidir_hda needs at least 2 threads");
+        }
+        const auto begin = Clock::now();
+        begin_heuristic_profile();
+        SearchResult result;
+
+        if (s == t) {
+            result.found = true;
+            result.cost = 0;
+            result.path = {s};
+            result.stats.per_worker_expanded.assign(config.threads, 0);
+            result.time_ms = ms(Clock::now() - begin);
+            return result;
+        }
+
+        struct Message {
+            Vertex v, parent;
+            double g;
+        };
+
+        struct Owner {
+            Mutex inbox_lock;
+            Condition inbox_cv;
+            std::deque<Message> inbox;
+            Heap open;  // accessible only by this worker
+        };
+
+        struct Direction {
+            // g[v] uses seq_cst store/load (like bidir_parallel) so a meeting is never missed.
+            std::vector<std::atomic<double>> g;
+            std::vector<Vertex> parent;  // written only by v's owner; read after join
+            Config config;               // threads = size of this group, used by owner()
+            int base;                    // global worker id of this group's first worker
+            Vertex destination;          // forward -> t, backward -> s
+            std::atomic<uint64_t> outstanding{1};
+
+            Direction(size_t n, const Config& c, int threads, int first, Vertex dest)
+                : g(n), parent(n, NONE), config(c), base(first), destination(dest) {
+                config.threads = threads;
+                for (auto& x : g) {
+                    x.store(INF, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        const int forward_threads = (config.threads + 1) / 2;
+        const int backward_threads = config.threads - forward_threads;
+
+        struct Context {
+            const Graph& graph;
+            Config config;
+            Direction forward, backward;
+            std::vector<std::unique_ptr<Owner>> workers;
+            std::vector<SearchStats> counters;
+            std::atomic<bool> done{false};
+
+            Mutex best_lock;
+            double U = INF;                  // guarded by best_lock
+            Vertex meeting = NONE;           // guarded by best_lock
+            std::atomic<double> bound{INF};  // latest U, for lock-free reads
+
+            Context(const Graph& g, Vertex s, Vertex t, const Config& c, int nf, int nb)
+                : graph(g), config(c),
+                  forward(g.size(), c, nf, 0, t), backward(g.size(), c, nb, nf, s),
+                  counters(c.threads) {
+                for (int i = 0; i < c.threads; ++i) {
+                    workers.emplace_back(std::make_unique<Owner>());
+                }
+            }
+
+            Direction& side(bool is_forward) { return is_forward ? forward : backward; }
+
+            // `mine` has just been stored into own.g[v]; check if the other side reached v.
+            void meet(Vertex v, double mine, const Direction& other) {
+                double theirs = other.g[v].load();
+                if (!std::isfinite(theirs)) {
+                    return;
+                }
+                double cand = mine + theirs;
+                if (cand + EPS >= bound.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                Lock l(best_lock);
+                if (cand + EPS < U) {
+                    U = cand;
+                    meeting = v;
+                    bound.store(cand, std::memory_order_relaxed);
+                }
+            }
+
+            void send_batch(int target, const std::vector<Message>& batch) {
+                if (batch.empty()) {
+                    return;
+                }
+                Owner& dest = *workers[target];
+                Lock guard(dest.inbox_lock);
+                for (const auto& msg : batch) {
+                    dest.inbox.push_back(msg);
+                }
+                dest.inbox_cv.one();
+            }
+
+            // One unit of work of direction `d` is complete. When a direction runs
+            // out of work, the whole search is finished.
+            void finish(Direction& d, uint64_t n = 1) {
+                uint64_t old = d.outstanding.fetch_sub(n, std::memory_order_acq_rel);
+                if (old < n) {
+                    std::abort();
+                }
+                if (old == n) {
+                    done.store(true, std::memory_order_release);
+                    for (auto& w : workers) {
+                        Lock guard(w->inbox_lock);
+                        w->inbox_cv.all();
+                    }
+                }
+            }
+        } ctx(graph, s, t, config, forward_threads, backward_threads);
+
+        // Seed both directions.
+        ctx.forward.g[s].store(0);
+        ctx.backward.g[t].store(0);
+        {
+            int fo = ctx.forward.base + owner(graph, s, ctx.forward.config);
+            int bo = ctx.backward.base + owner(graph, t, ctx.backward.config);
+            ctx.workers[fo]->open.push({graph.heuristic(s, t), 0, s});
+            ctx.workers[bo]->open.push({graph.heuristic(t, s), 0, t});
+            ctx.counters[fo].assigned += 1;
+            ctx.counters[bo].assigned += 1;
+        }
+
+        struct Worker {
+            Context* c;
+            int id;           // global worker id
+            bool is_forward;
+
+            static void* run(void* ptr) {
+                auto& self = *static_cast<Worker*>(ptr);
+                auto& c = *self.c;
+                Direction& d = c.side(self.is_forward);
+                const Direction& other = c.side(!self.is_forward);
+                const auto& adjacency = self.is_forward ? c.graph.adj : c.graph.reverse;
+                const int group = d.config.threads;
+                const int local_id = self.id - d.base;
+                const bool prune = c.config.prune;
+                Owner& own = *c.workers[self.id];
+                SearchStats& stats = c.counters[self.id];
+                begin_heuristic_profile();
+
+                auto pruned = [&](double f) {
+                    return prune && f >= c.bound.load(std::memory_order_relaxed) - EPS;
+                };
+                // Owner-only update of g/parent; returns true when the path improved.
+                auto relax = [&](Vertex v, Vertex parent, double ng) {
+                    if (!(ng + EPS < d.g[v].load(std::memory_order_relaxed))) {
+                        return false;
+                    }
+                    d.g[v].store(ng);  // seq_cst, pairs with the load in meet()
+                    d.parent[v] = parent;
+                    ++stats.improved;
+                    c.meet(v, ng, other);
+                    return true;
+                };
+
+                std::vector<std::vector<Message>> outbox(group);
+                std::vector<int> touched;
+                std::vector<uint8_t> ever_touched(group, 0);
+                int expanded_since_flush = 0;
+
+                auto flush = [&](int dst) {
+                    if (outbox[dst].empty()) {
+                        return;
+                    }
+                    ++stats.remote_batches;
+                    c.send_batch(d.base + dst, outbox[dst]);
+                    outbox[dst].clear();
+                };
+                auto flush_all = [&]() {
+                    for (int dst : touched) {
+                        flush(dst);
+                    }
+                    expanded_since_flush = 0;
+                };
+
+                while (!c.done.load(std::memory_order_acquire)) {
+                    // ---- 1. Drain a bounded batch from the inbox ----
+                    std::vector<Message> received;
+                    {
+                        Lock lock(own.inbox_lock);
+                        int n = std::min(int(own.inbox.size()), c.config.batch);
+                        received.reserve(n);
+                        for (int i = 0; i < n; ++i) {
+                            received.push_back(own.inbox.front());
+                            own.inbox.pop_front();
+                        }
+                    }
+                    for (const auto& msg : received) {
+                        ++stats.inbox_received;
+                        ++stats.assigned;
+                        if (relax(msg.v, msg.parent, msg.g)) {
+                            double f = msg.g + c.graph.heuristic(msg.v, d.destination);
+                            if (!pruned(f)) {
+                                own.open.push({f, msg.g, msg.v});  // credit moves to the heap entry
+                                continue;
+                            }
+                            ++stats.pruned;
+                        } else {
+                            ++stats.stale;
+                        }
+                        c.finish(d);
+                    }
+
+                    // ---- 2. Expand one node from the local heap ----
+                    if (!own.open.empty()) {
+                        Entry e = own.open.top();
+                        own.open.pop();
+                        if (e.g > d.g[e.v].load(std::memory_order_relaxed) + EPS) {
+                            ++stats.stale;
+                            c.finish(d);
+                            continue;
+                        }
+                        if (pruned(e.f)) {
+                            ++stats.pruned;
+                            c.finish(d);
+                            continue;
+                        }
+
+                        ++stats.expanded;
+                        for (const auto& edge : adjacency[e.v]) {
+                            ++stats.generated;
+                            double ng = e.g + edge.cost;
+                            double nf = ng + c.graph.heuristic(edge.to, d.destination);
+                            if (pruned(nf)) {
+                                ++stats.pruned;
+                                continue;
+                            }
+                            int dst = owner(c.graph, edge.to, d.config);
+                            if (dst == local_id) {
+                                ++stats.assigned;
+                                if (relax(edge.to, e.v, ng)) {
+                                    d.outstanding.fetch_add(1, std::memory_order_acq_rel);
+                                    own.open.push({nf, ng, edge.to});
+                                }
+                            } else {
+                                ++stats.remote;
+                                if (!ever_touched[dst]) {
+                                    ever_touched[dst] = 1;
+                                    touched.push_back(dst);
+                                }
+                                // Credit taken before buffering, so the group cannot look idle.
+                                d.outstanding.fetch_add(1, std::memory_order_acq_rel);
+                                outbox[dst].push_back({edge.to, e.v, ng});
+                                if (int(outbox[dst].size()) >= c.config.batch) {
+                                    flush(dst);
+                                }
+                            }
+                        }
+                        if (++expanded_since_flush >= c.config.flush_interval) {
+                            flush_all();
+                        }
+                        c.finish(d);
+                        continue;
+                    }
+
+                    // ---- 3. Idle: flush and wait on own inbox ----
+                    flush_all();
+                    {
+                        Lock lock(own.inbox_lock);
+                        while (own.inbox.empty() && !c.done.load(std::memory_order_acquire)) {
+                            auto before = Clock::now();
+                            own.inbox_cv.wait(own.inbox_lock);
+                            stats.wait_ms += ms(Clock::now() - before);
+                        }
+                    }
+                }
+                end_heuristic_profile(stats);
+                return nullptr;
+            }
+        };
+
+        std::vector<Worker> worker;
+        worker.reserve(config.threads);
+        for (int i = 0; i < config.threads; ++i) {
+            worker.push_back({&ctx, i, i < forward_threads});
+        }
+        std::vector<pthread_t> threads(config.threads);
+        for (int i = 0; i < config.threads; ++i) {
+            if (int err = pthread_create(&threads[i], nullptr, Worker::run, &worker[i])) {
+                throw std::runtime_error("pthread_create failed: " + std::to_string(err));
+            }
+        }
+        for (auto& thread : threads) {
+            pthread_join(thread, nullptr);
+        }
+
+        build_bidirectional_path(graph, s, t, ctx.meeting, ctx.forward.parent, ctx.backward.parent, result);
+
+        aggregate(result, ctx.counters);
+        for (int i = 0; i < config.threads; ++i) {
+            (i < forward_threads ? result.stats.forward_expanded : result.stats.backward_expanded) += ctx.counters[i].expanded;
+        }
         end_heuristic_profile(result.stats);
         result.time_ms = ms(Clock::now() - begin);
         return result;
