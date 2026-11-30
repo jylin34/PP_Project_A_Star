@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
             if (key == "--help" || key == "-h") {
                 std::cout << "Usage: parallel_astar --algorithm dijkstra|sequential|bidirectional|bidir_parallel|shared|hda|bidir_hda "
                              "[--grid N --seed N --density D | --nodes nodes.csv --edges edges.csv] "
-                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1 --profile-workflow 0|1]\n";
+                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1 --profile-workflow 0|1 --credit-policy baseline|batch-register|batch-retire|batch-all]\n";
                 return 0;
             }
             if (key.rfind("--", 0) != 0 || i + 1 >= argc) {
@@ -85,6 +85,14 @@ int main(int argc, char** argv) {
         cfg.batch = std::stoi(get("batch", "32"));
         cfg.flush_interval = std::stoi(get("flush-interval", "8"));
         cfg.prune = get("prune", "1") != "0";
+        const auto credit_policy = get("credit-policy", "baseline");
+        if (credit_policy == "baseline") cfg.credit_policy = astar::CreditPolicy::baseline;
+        else if (credit_policy == "batch-register") cfg.credit_policy = astar::CreditPolicy::batch_register;
+        else if (credit_policy == "batch-retire") cfg.credit_policy = astar::CreditPolicy::batch_retire;
+        else if (credit_policy == "batch-all") cfg.credit_policy = astar::CreditPolicy::batch_all;
+        else throw std::runtime_error("unknown credit policy");
+        if (algorithm != "hda" && credit_policy != "baseline")
+            throw std::runtime_error("non-baseline credit policy requires hda");
 
         // Time every heuristic() call. Measure the timer's own cost first so it
         // can be subtracted (an empty timed region costs this much per call).
@@ -236,6 +244,14 @@ int main(int argc, char** argv) {
                   << ",\"per_worker_generated\":" << json_vec(r.stats.per_worker_generated)
                   << ",\"per_worker_assigned\":" << json_vec(r.stats.per_worker_assigned)
                   << ",\"verified\":" << (verified ? "true" : "false");
+        if (algorithm == "hda") {
+            std::cout << ",\"credit_policy\":\"" << credit_policy << "\""
+                      << ",\"credit_register_ops\":" << r.stats.credit_register_ops
+                      << ",\"credit_retire_ops\":" << r.stats.credit_retire_ops
+                      << ",\"credit_atomic_ops\":" << r.stats.credit_register_ops + r.stats.credit_retire_ops
+                      << ",\"credit_registered\":" << r.stats.credit_registered
+                      << ",\"credit_retired\":" << r.stats.credit_retired;
+        }
         if (cfg.profile_workflow) {
             std::cout << ",\"workflow_setup_ms\":" << json_number(r.workflow_setup_ms)
                       << ",\"workflow_parallel_ms\":" << json_number(r.workflow_parallel_ms)

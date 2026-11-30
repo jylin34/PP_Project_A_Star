@@ -194,3 +194,11 @@ Use `./run_profile.sh` for paired baseline/profiled HDA* runs and exclusive
 per-worker component timing. See [workflow profiling](docs/WORKFLOW_PROFILING.md)
 for experiment commands, definitions and limitations. Keep profiling separate
 from final uninstrumented performance benchmarks.
+
+### HDA* accounting ablation (BWCA)
+
+Use `./run_bwca.sh` to compare the original per-item credit policy with batched
+registration, batched inbox retirement, and their combination. All policies
+share the same executable and use Dijkstra verification. The default `hda`
+credit policy remains `baseline`. See [docs/BWCA.md](docs/BWCA.md) for the
+termination invariant, experiment commands, metrics and limitations.

@@ -165,6 +165,10 @@ namespace astar {
                 out.stats.inbox_received += x.inbox_received;
                 out.stats.assigned += x.assigned;
                 out.stats.wait_ms += x.wait_ms;
+                out.stats.credit_register_ops += x.credit_register_ops;
+                out.stats.credit_retire_ops += x.credit_retire_ops;
+                out.stats.credit_registered += x.credit_registered;
+                out.stats.credit_retired += x.credit_retired;
                 out.stats.heuristic_calls += x.heuristic_calls;
                 out.stats.heuristic_ms += x.heuristic_ms;
                 out.stats.per_worker_expanded.push_back(x.expanded);
@@ -435,7 +439,7 @@ namespace astar {
     // V3: Hash-Distributed A* (HDA*)
     // ============================================================================
 
-    template<bool Profile>
+    template<bool Profile, bool BatchRegister, bool BatchRetire>
     SearchResult hda_impl(const Graph& graph, Vertex s, Vertex t, const Config& config) {
         check_config(graph, s, t, config);
         const auto begin = Clock::now();
@@ -506,7 +510,17 @@ namespace astar {
                 }
             }
 
-            void finish(WorkerProfile& p, uint64_t n = 1) {
+            void register_work(WorkerProfile& p, SearchStats& stats, uint64_t n) {
+                if (!n) return;
+                measured<Profile>(p, Block::credit, [&] { outstanding.fetch_add(n, std::memory_order_acq_rel); });
+                ++stats.credit_register_ops;
+                stats.credit_registered += n;
+            }
+
+            void finish(WorkerProfile& p, SearchStats& stats, uint64_t n = 1) {
+                if (!n) return;
+                ++stats.credit_retire_ops;
+                stats.credit_retired += n;
                 uint64_t old = measured<Profile>(p, Block::credit, [&] { return outstanding.fetch_sub(n, std::memory_order_acq_rel); });
                 if (old < n) {
                     std::abort();
@@ -551,10 +565,24 @@ namespace astar {
                 int expanded_since_flush = 0;
 
                 if constexpr (Profile) p.leave(Block::other);
+                // Unregistered children stay owner-private while the active parent
+                // retains its credit. Publish only after registering all pending work.
+                uint64_t pending_registration = 0;
+                auto register_child = [&]() {
+                    if constexpr (BatchRegister) ++pending_registration;
+                    else c.register_work(p, stats, 1);
+                };
+                auto register_pending = [&]() {
+                    if constexpr (BatchRegister) {
+                        c.register_work(p, stats, pending_registration);
+                        pending_registration = 0;
+                    }
+                };
                 auto flush = [&](int dst) {
                     if (outbox[dst].empty()) {
                         return;
                     }
+                    register_pending();
                     ++ stats.remote_batches;
                     c.send_batch(dst, outbox[dst], p);
                     outbox[dst].clear();
@@ -580,6 +608,7 @@ namespace astar {
                         }
                     }
 
+                    uint64_t rejected = 0;
                     for (const auto& msg : received) {
                         Phase<Profile> phase(p, Block::inbox);
                         ++ stats.inbox_received;
@@ -603,8 +632,12 @@ namespace astar {
                             ++ stats.stale;
                         }
                         // Discarded inbox credit must be completed exactly once.
-                        c.finish(p);
+                        if constexpr (BatchRetire) ++rejected;
+                        else c.finish(p, stats);
                     }
+                    // Each discarded message retains its credit until this point;
+                    // accepted messages transfer their existing credit to the heap.
+                    if constexpr (BatchRetire) c.finish(p, stats, rejected);
 
                     // ---- 2. Expand one node from the local heap ----
                     if (!own.open.empty()) {
@@ -614,17 +647,17 @@ namespace astar {
                         auto it = measured<Profile>(p, Block::state, [&] { return own.table.find(e.v); });
                         if (it == own.table.end() || e.g > it->second.g + EPS) {
                             ++stats.stale;
-                            c.finish(p);
+                            c.finish(p, stats);
                             continue;
                         }
                         if (c.config.prune && e.f >= c.incumbent.load(std::memory_order_relaxed) - EPS) {
                             ++stats.pruned;
-                            c.finish(p);
+                            c.finish(p, stats);
                             continue;
                         }
                         if (e.v == c.goal) {
                             update_min(c.incumbent, e.g);
-                            c.finish(p);
+                            c.finish(p, stats);
                             continue;
                         }
 
@@ -650,8 +683,8 @@ namespace astar {
                                     if (edge.to == c.goal) {
                                         update_min(c.incumbent, ng);
                                     }
-                                    // Register before owner-exclusive local queue publication.
-                                    measured<Profile>(p, Block::credit, [&] { c.outstanding.fetch_add(1, std::memory_order_acq_rel); });
+                                    // Local heap is owner-private; batched registration precedes parent retirement.
+                                    register_child();
                                     measured<Profile>(p, Block::heap, [&] { own.open.push({nf, ng, edge.to}); });
                                 }
                             } else {
@@ -663,9 +696,8 @@ namespace astar {
                                     ever_touched[dst] = 1;
                                     touched.push_back(dst);
                                 }
-                                // This token represents work buffered but not yet published.
-                                // Thus an idle sender cannot cause premature global quiescence.
-                                measured<Profile>(p, Block::credit, [&] { c.outstanding.fetch_add(1, std::memory_order_acq_rel); });
+                                // Reserve a credit now (baseline) or before publication/parent retirement.
+                                register_child();
                                 buffer.push_back({edge.to, e.v, ng});
                                 if (int(buffer.size()) >= c.config.batch) {
                                     flush(dst);
@@ -673,12 +705,13 @@ namespace astar {
                             }
                         }
 
+                        register_pending();
                         // Periodically flush persistent sender-side buffers so receivers
                         // are not starved; all buffered messages already own credits.
                         if (++expanded_since_flush >= c.config.flush_interval) {
                             flush_all();
                         }
-                        c.finish(p);
+                        c.finish(p, stats);
                         continue;
                     }
 
@@ -754,6 +787,12 @@ namespace astar {
         }
 
         aggregate(result, ctx.counters);
+        // The root starts with one implicit credit; no atomic registration for it.
+        if (ctx.outstanding.load(std::memory_order_acquire) != 0 ||
+            result.stats.credit_registered + 1 != result.stats.credit_retired ||
+            result.stats.remote != result.stats.inbox_received) {
+            throw std::runtime_error("HDA work credit conservation failure");
+        }
         end_heuristic_profile(result.stats);
         if constexpr (Profile) {
             result.workflow_workers = std::move(ctx.profiles);
@@ -765,8 +804,19 @@ namespace astar {
         return result;
     }
 
+    template<bool Profile>
+    SearchResult dispatch_credit(const Graph& graph, Vertex s, Vertex t, const Config& config) {
+        switch (config.credit_policy) {
+            case CreditPolicy::baseline: return hda_impl<Profile, false, false>(graph,s,t,config);
+            case CreditPolicy::batch_register: return hda_impl<Profile, true, false>(graph,s,t,config);
+            case CreditPolicy::batch_retire: return hda_impl<Profile, false, true>(graph,s,t,config);
+            case CreditPolicy::batch_all: return hda_impl<Profile, true, true>(graph,s,t,config);
+        }
+        throw std::runtime_error("invalid credit policy");
+    }
+
     SearchResult hda(const Graph& graph, Vertex s, Vertex t, const Config& config) {
-        return config.profile_workflow ? hda_impl<true>(graph, s, t, config) : hda_impl<false>(graph, s, t, config);
+        return config.profile_workflow ? dispatch_credit<true>(graph,s,t,config) : dispatch_credit<false>(graph,s,t,config);
     }
 
     // ============================================================================

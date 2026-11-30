@@ -36,6 +36,9 @@ using Vertex = uint32_t;
         uint64_t expanded=0, generated=0, improved=0, stale=0, pruned=0;
         uint64_t remote=0, remote_batches=0, inbox_received=0, assigned=0;
         uint64_t forward_expanded=0, backward_expanded=0;
+        // Single-direction HDA* only; worker-local counters, not shared atomics.
+        uint64_t credit_register_ops=0, credit_retire_ops=0;
+        uint64_t credit_registered=0, credit_retired=0;
         uint64_t heuristic_calls=0;   // number of Graph::heuristic() calls
         double heuristic_ms=0;        // time inside heuristic(), only with --profile-heuristic 1
         double wait_ms=0;
@@ -54,6 +57,8 @@ using Vertex = uint32_t;
         double workflow_setup_ms=0, workflow_parallel_ms=0, workflow_finalize_ms=0;
     };
 
+    enum class CreditPolicy { baseline, batch_register, batch_retire, batch_all };
+
     struct Config {
         int threads=1;
         std::string hash="zobrist";
@@ -62,6 +67,7 @@ using Vertex = uint32_t;
         int flush_interval=8;
         bool prune=true;
         bool profile_workflow=false;
+        CreditPolicy credit_policy=CreditPolicy::baseline;
     };
 
     // ---- Heuristic profiling ----

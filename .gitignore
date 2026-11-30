@@ -17,3 +17,6 @@
 
 # Converted Taiwan road network (tools/gr_to_csv.py)
 /data/taiwan/
+
+# Windows attachment metadata
+*:Zone.Identifier
