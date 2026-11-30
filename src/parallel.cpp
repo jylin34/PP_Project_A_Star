@@ -49,6 +49,14 @@ namespace astar {
             ~Lock() { m.unlock(); }
         };
 
+        template<bool Profile> struct ProfileLock {
+            Mutex& m;
+            ProfileLock(Mutex& mutex, WorkerProfile& p) : m(mutex) {
+                measured<Profile>(p, Block::lock_wait, [&] { m.lock(); });
+            }
+            ~ProfileLock() { m.unlock(); }
+        };
+
         struct Condition {
             pthread_cond_t v{};
 
@@ -427,7 +435,8 @@ namespace astar {
     // V3: Hash-Distributed A* (HDA*)
     // ============================================================================
 
-    SearchResult hda(const Graph& graph, Vertex s, Vertex t, const Config& config) {
+    template<bool Profile>
+    SearchResult hda_impl(const Graph& graph, Vertex s, Vertex t, const Config& config) {
         check_config(graph, s, t, config);
         const auto begin = Clock::now();
         begin_heuristic_profile();
@@ -439,6 +448,10 @@ namespace astar {
             result.path = {s};
             result.stats.per_worker_expanded.assign(config.threads, 0);
             result.time_ms = ms(Clock::now() - begin);
+            if constexpr (Profile) {
+                result.workflow_workers.resize(config.threads);
+                result.workflow_setup_ms = result.time_ms;
+            }
             return result;
         }
 
@@ -461,12 +474,14 @@ namespace astar {
             Config config;
             std::vector<std::unique_ptr<Owner>> workers;
             std::vector<SearchStats> counters;
+            std::vector<WorkerProfile> profiles;
             std::atomic<uint64_t> outstanding{1};
             std::atomic<bool> done{false};
             std::atomic<double> incumbent{INF};
 
             Context(const Graph& g, Vertex s, Vertex t, const Config& c)
                 : graph(g), start(s), goal(t), config(c), counters(c.threads) {
+                if constexpr (Profile) profiles.resize(c.threads);
                 for (int i = 0; i < c.threads; ++i) {
                     workers.emplace_back(std::make_unique<Owner>());
                 }
@@ -475,14 +490,15 @@ namespace astar {
             int who(Vertex v) const { return owner(graph, v, config); }
 
             // IMPORTANT: count credits before publishing under the destination inbox lock.
-            void send_batch(int target, const std::vector<Message>& batch) {
+            void send_batch(int target, const std::vector<Message>& batch, WorkerProfile& p) {
                 if (batch.empty()) {
                     return;
                 }
+                Phase<Profile> phase(p, Block::send);
                 // Message credits were already reserved when entering sender-side outbox.
                 Owner& dest = *workers[target];
                 {
-                    Lock guard(dest.inbox_lock);
+                    ProfileLock<Profile> guard(dest.inbox_lock, p);
                     for (const auto& msg : batch) {
                         dest.inbox.push_back(msg);
                     }
@@ -490,17 +506,18 @@ namespace astar {
                 }
             }
 
-            void finish(uint64_t n = 1) {
-                uint64_t old = outstanding.fetch_sub(n, std::memory_order_acq_rel);
+            void finish(WorkerProfile& p, uint64_t n = 1) {
+                uint64_t old = measured<Profile>(p, Block::credit, [&] { return outstanding.fetch_sub(n, std::memory_order_acq_rel); });
                 if (old < n) {
                     std::abort();
                 }
                 if (old == n) {
+                    Phase<Profile> phase(p, Block::wake);
                     done.store(true, std::memory_order_release);
                     // Locking each inbox when waking prevents a lost wakeup between
                     // checking `done` and entering pthread_cond_wait.
                     for (auto& w : workers) {
-                        Lock guard(w->inbox_lock);
+                        ProfileLock<Profile> guard(w->inbox_lock, p);
                         w->inbox_cv.all();
                     }
                 }
@@ -521,20 +538,25 @@ namespace astar {
                 auto& c = *self.c;
                 Owner& own = *c.workers[self.id];
                 SearchStats& stats = c.counters[self.id];
+                WorkerProfile unused;
+                WorkerProfile& p = Profile ? c.profiles[self.id] : unused;
+                if constexpr (Profile) p.begin();
                 begin_heuristic_profile();
 
+                if constexpr (Profile) p.enter(Block::init);
                 std::vector<std::vector<Message>> outbox(c.config.threads);
                 std::vector<int> touched;
                 touched.reserve(c.config.threads);
                 std::vector<uint8_t> ever_touched(c.config.threads, 0);
                 int expanded_since_flush = 0;
 
+                if constexpr (Profile) p.leave(Block::other);
                 auto flush = [&](int dst) {
                     if (outbox[dst].empty()) {
                         return;
                     }
                     ++ stats.remote_batches;
-                    c.send_batch(dst, outbox[dst]);
+                    c.send_batch(dst, outbox[dst], p);
                     outbox[dst].clear();
                 };
                 auto flush_all = [&]() {
@@ -548,7 +570,8 @@ namespace astar {
                     // ---- 1. Drain a bounded batch from the inbox ----
                     std::vector<Message> received;
                     {
-                        Lock lock(own.inbox_lock);
+                        Phase<Profile> phase(p, Block::inbox);
+                        ProfileLock<Profile> lock(own.inbox_lock, p);
                         int n = std::min(int(own.inbox.size()), c.config.batch);
                         received.reserve(n);
                         for (int i = 0; i < n; ++i) {
@@ -558,19 +581,20 @@ namespace astar {
                     }
 
                     for (const auto& msg : received) {
+                        Phase<Profile> phase(p, Block::inbox);
                         ++ stats.inbox_received;
                         ++ stats.assigned;
-                        auto it = own.table.find(msg.v);
+                        auto it = measured<Profile>(p, Block::state, [&] { return own.table.find(msg.v); });
                         if (it == own.table.end() || msg.g + EPS < it->second.g) {
-                            own.table[msg.v] = {msg.g, msg.parent};
+                            measured<Profile>(p, Block::state, [&] { own.table[msg.v] = {msg.g, msg.parent}; });
                             ++ stats.improved;
                             if (msg.v == c.goal) {
                                 update_min(c.incumbent, msg.g);
                             }
-                            double f = msg.g + c.graph.heuristic(msg.v, c.goal);
+                            double f = msg.g + measured<Profile>(p, Block::heuristic, [&] { return c.graph.heuristic(msg.v, c.goal); });
                             if (!c.config.prune || f < c.incumbent.load(std::memory_order_relaxed) - EPS) {
                                 // Inbox credit transfers to local heap entry: no count change.
-                                own.open.push({f, msg.g, msg.v});
+                                measured<Profile>(p, Block::heap, [&] { own.open.push({f, msg.g, msg.v}); });
                                 continue;
                             }
                             ++ stats.pruned;
@@ -579,28 +603,28 @@ namespace astar {
                             ++ stats.stale;
                         }
                         // Discarded inbox credit must be completed exactly once.
-                        c.finish();
+                        c.finish(p);
                     }
 
                     // ---- 2. Expand one node from the local heap ----
                     if (!own.open.empty()) {
-                        Entry e = own.open.top();
-                        own.open.pop();
+                        Phase<Profile> phase(p, Block::expand);
+                        Entry e = measured<Profile>(p, Block::heap, [&] { Entry entry = own.open.top(); own.open.pop(); return entry; });
 
-                        auto it = own.table.find(e.v);
+                        auto it = measured<Profile>(p, Block::state, [&] { return own.table.find(e.v); });
                         if (it == own.table.end() || e.g > it->second.g + EPS) {
                             ++stats.stale;
-                            c.finish();
+                            c.finish(p);
                             continue;
                         }
                         if (c.config.prune && e.f >= c.incumbent.load(std::memory_order_relaxed) - EPS) {
                             ++stats.pruned;
-                            c.finish();
+                            c.finish(p);
                             continue;
                         }
                         if (e.v == c.goal) {
                             update_min(c.incumbent, e.g);
-                            c.finish();
+                            c.finish(p);
                             continue;
                         }
 
@@ -608,28 +632,30 @@ namespace astar {
                         for (const auto& edge : c.graph.adj[e.v]) {
                             ++stats.generated;
                             double ng = e.g + edge.cost;
-                            double nf = ng + c.graph.heuristic(edge.to, c.goal);
+                            double nf = ng + measured<Profile>(p, Block::heuristic, [&] { return c.graph.heuristic(edge.to, c.goal); });
                             if (c.config.prune && nf >= c.incumbent.load(std::memory_order_relaxed) - EPS) {
                                 ++stats.pruned;
                                 continue;
                             }
 
-                            int dst = c.who(edge.to);
+                            int dst = measured<Profile>(p, Block::hash, [&] { return c.who(edge.to); });
                             if (dst == self.id) {
+                                Phase<Profile> local(p, Block::local);
                                 // Local successor.
                                 ++stats.assigned;
-                                auto jt = own.table.find(edge.to);
+                                auto jt = measured<Profile>(p, Block::state, [&] { return own.table.find(edge.to); });
                                 if (jt == own.table.end() || ng + EPS < jt->second.g) {
-                                    own.table[edge.to] = {ng, e.v};
+                                    measured<Profile>(p, Block::state, [&] { own.table[edge.to] = {ng, e.v}; });
                                     ++stats.improved;
                                     if (edge.to == c.goal) {
                                         update_min(c.incumbent, ng);
                                     }
                                     // Register before owner-exclusive local queue publication.
-                                    c.outstanding.fetch_add(1, std::memory_order_acq_rel);
-                                    own.open.push({nf, ng, edge.to});
+                                    measured<Profile>(p, Block::credit, [&] { c.outstanding.fetch_add(1, std::memory_order_acq_rel); });
+                                    measured<Profile>(p, Block::heap, [&] { own.open.push({nf, ng, edge.to}); });
                                 }
                             } else {
+                                Phase<Profile> remote(p, Block::remote);
                                 // Remote successor.
                                 ++stats.remote;
                                 auto& buffer = outbox[dst];
@@ -639,7 +665,7 @@ namespace astar {
                                 }
                                 // This token represents work buffered but not yet published.
                                 // Thus an idle sender cannot cause premature global quiescence.
-                                c.outstanding.fetch_add(1, std::memory_order_acq_rel);
+                                measured<Profile>(p, Block::credit, [&] { c.outstanding.fetch_add(1, std::memory_order_acq_rel); });
                                 buffer.push_back({edge.to, e.v, ng});
                                 if (int(buffer.size()) >= c.config.batch) {
                                     flush(dst);
@@ -652,7 +678,7 @@ namespace astar {
                         if (++expanded_since_flush >= c.config.flush_interval) {
                             flush_all();
                         }
-                        c.finish();
+                        c.finish(p);
                         continue;
                     }
 
@@ -664,10 +690,10 @@ namespace astar {
                     // A completely idle owner waits only on its OWN inbox mutex/CV.
                     // No global scheduler mutex is acquired on the hot path.
                     {
-                        Lock lock(own.inbox_lock);
+                        ProfileLock<Profile> lock(own.inbox_lock, p);
                         while (own.inbox.empty() && !c.done.load(std::memory_order_acquire)) {
                             auto before = Clock::now();
-                            own.inbox_cv.wait(own.inbox_lock);
+                            measured<Profile>(p, Block::idle, [&] { own.inbox_cv.wait(own.inbox_lock); });
                             stats.wait_ms += ms(Clock::now() - before);
                         }
                         if (c.done.load(std::memory_order_acquire) && own.inbox.empty()) {
@@ -676,6 +702,7 @@ namespace astar {
                     }
                 }
                 end_heuristic_profile(stats);
+                if constexpr (Profile) p.end();
                 return nullptr;
             }
         };
@@ -687,6 +714,8 @@ namespace astar {
         }
 
         std::vector<pthread_t> threads(config.threads);
+        Clock::time_point parallel_begin{}, parallel_end{};
+        if constexpr (Profile) parallel_begin = Clock::now();
         for (int i = 0; i < config.threads; ++i) {
             if (int err = pthread_create(&threads[i], nullptr, Worker::run, &worker[i])) {
                 throw std::runtime_error("pthread_create failed: " + std::to_string(err));
@@ -695,6 +724,8 @@ namespace astar {
         for (auto& thread : threads) {
             pthread_join(thread, nullptr);
         }
+
+        if constexpr (Profile) parallel_end = Clock::now();
 
         // Reconstruct path by following parents across owner tables.
         auto it = ctx.workers[ctx.who(t)]->table.find(t);
@@ -724,8 +755,18 @@ namespace astar {
 
         aggregate(result, ctx.counters);
         end_heuristic_profile(result.stats);
-        result.time_ms = ms(Clock::now() - begin);
+        if constexpr (Profile) {
+            result.workflow_workers = std::move(ctx.profiles);
+            result.workflow_setup_ms = ms(parallel_begin - begin);
+            result.workflow_parallel_ms = ms(parallel_end - parallel_begin);
+            result.workflow_finalize_ms = ms(Clock::now() - parallel_end);
+            result.time_ms = result.workflow_setup_ms + result.workflow_parallel_ms + result.workflow_finalize_ms;
+        } else result.time_ms = ms(Clock::now() - begin);
         return result;
+    }
+
+    SearchResult hda(const Graph& graph, Vertex s, Vertex t, const Config& config) {
+        return config.profile_workflow ? hda_impl<true>(graph, s, t, config) : hda_impl<false>(graph, s, t, config);
     }
 
     // ============================================================================

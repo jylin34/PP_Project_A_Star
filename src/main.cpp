@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
             if (key == "--help" || key == "-h") {
                 std::cout << "Usage: parallel_astar --algorithm dijkstra|sequential|bidirectional|bidir_parallel|shared|hda|bidir_hda "
                              "[--grid N --seed N --density D | --nodes nodes.csv --edges edges.csv] "
-                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1]\n";
+                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1 --profile-workflow 0|1]\n";
                 return 0;
             }
             if (key.rfind("--", 0) != 0 || i + 1 >= argc) {
@@ -89,6 +89,10 @@ int main(int argc, char** argv) {
         // Time every heuristic() call. Measure the timer's own cost first so it
         // can be subtracted (an empty timed region costs this much per call).
         astar::profile_heuristic = get("profile-heuristic", "0") != "0";
+        cfg.profile_workflow = get("profile-workflow", "0") != "0";
+        if (cfg.profile_workflow && (algorithm != "hda" || astar::profile_heuristic)) {
+            throw std::runtime_error("--profile-workflow requires hda and --profile-heuristic 0");
+        }
         double timer_overhead_ns = 0;
         if (astar::profile_heuristic) {
             const int rounds = 1000000;
@@ -231,8 +235,25 @@ int main(int argc, char** argv) {
                   << ",\"per_worker_expanded\":" << json_vec(r.stats.per_worker_expanded)
                   << ",\"per_worker_generated\":" << json_vec(r.stats.per_worker_generated)
                   << ",\"per_worker_assigned\":" << json_vec(r.stats.per_worker_assigned)
-                  << ",\"verified\":" << (verified ? "true" : "false")
-                  << "}\n";
+                  << ",\"verified\":" << (verified ? "true" : "false");
+        if (cfg.profile_workflow) {
+            std::cout << ",\"workflow_setup_ms\":" << json_number(r.workflow_setup_ms)
+                      << ",\"workflow_parallel_ms\":" << json_number(r.workflow_parallel_ms)
+                      << ",\"workflow_finalize_ms\":" << json_number(r.workflow_finalize_ms)
+                      << ",\"workflow_workers\":[";
+            for (size_t i = 0; i < r.workflow_workers.size(); ++i) {
+                if (i) std::cout << ',';
+                const auto& w = r.workflow_workers[i];
+                std::cout << "{\"worker\":" << i << ",\"elapsed_ns\":" << w.elapsed_ns << ",\"blocks\":{";
+                for (size_t j = 0; j < astar::block_names.size(); ++j) {
+                    if (j) std::cout << ',';
+                    std::cout << '\"' << astar::block_names[j] << "\":{\"ns\":" << w.ns[j] << ",\"calls\":" << w.calls[j] << '}';
+                }
+                std::cout << "}}";
+            }
+            std::cout << ']';
+        }
+        std::cout << "}\n";
         return 0;
     } 
     catch (const std::exception& e) {

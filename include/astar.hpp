@@ -1,4 +1,5 @@
 #pragma once
+#include "workflow_profile.hpp"
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -49,6 +50,8 @@ using Vertex = uint32_t;
         std::vector<Vertex> path;
         double time_ms=0;
         SearchStats stats;
+        std::vector<WorkerProfile> workflow_workers;
+        double workflow_setup_ms=0, workflow_parallel_ms=0, workflow_finalize_ms=0;
     };
 
     struct Config {
@@ -58,6 +61,7 @@ using Vertex = uint32_t;
         int batch=32;
         int flush_interval=8;
         bool prune=true;
+        bool profile_workflow=false;
     };
 
     // ---- Heuristic profiling ----

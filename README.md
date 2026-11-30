@@ -187,3 +187,10 @@ docs/                     architecture, experiment protocol, reference notes
 ### Acknowledgements
 
 Algorithmic inspiration: Jinnai & Fukunaga, "Abstract Zobrist Hashing: An Efficient Work Distribution Method for Parallel Best-First Search," AAAI 2016. Original repository is MIT-licensed. **This project is a new implementation; no source files copied from the reference repository.** OSM-based datasets require **© OpenStreetMap contributors** attribution and ODbL compliance.
+
+### HDA* workflow profiling
+
+Use `./run_profile.sh` for paired baseline/profiled HDA* runs and exclusive
+per-worker component timing. See [workflow profiling](docs/WORKFLOW_PROFILING.md)
+for experiment commands, definitions and limitations. Keep profiling separate
+from final uninstrumented performance benchmarks.
