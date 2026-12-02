@@ -27,12 +27,13 @@ FIELDS = (*METRICS,'wait_ms_sum','effective_batch','batch_fill','batches_per_exp
           *(f'{b}_{s}' for b in BLOCKS for s in ('ns','calls','share')))
 
 
-def execute(job,t,h,rep,b,f,prof,a):
+def execute(job,t,h,rep,b,f,prof,a,message_policy=None):
     cmd=[str(EXE),'--algorithm','hda','--verify','1','--threads',str(t),'--hash',h,
          '--credit-policy',a.credit_policy,'--profile-workflow',str(int(prof)),
          '--profile-heuristic','0','--start',str(job['start']),'--goal',str(job['goal']),
          '--tile',str(a.tile),'--batch',str(b),'--flush-interval',str(f),
          '--prune',str(int(not a.no_prune))]+job['graph_options']
+    if message_policy is not None: cmd += ["--message-policy",message_policy]
     p=subprocess.run(cmd,capture_output=True,text=True,timeout=a.timeout)
     if p.returncode: raise RuntimeError(f'{cmd}\n{p.stdout}\n{p.stderr}')
     r=json.loads(p.stdout)
@@ -51,6 +52,16 @@ def execute(job,t,h,rep,b,f,prof,a):
     row.update({k:r[k] for k in METRICS})
     row.update(wait_ms_sum=r['wait_ms_sum'],effective_batch=ratio(m,n),batch_fill=ratio(m,b*n),
                batches_per_expanded=ratio(n,r['expanded_nodes']),atomic_ops_per_credit=ratio(ro+do,reg+ret))
+    if message_policy is not None:
+        reasons=('flush_capacity','flush_periodic','flush_sender_idle','flush_receiver_idle','flush_priority')
+        if (r['message_policy']!=message_policy or sum(r[k] for k in reasons)!=n
+            or r['residence_messages']!=(m if prof else 0)
+            or (message_policy=='fixed' and (r['flush_receiver_idle'] or r['flush_priority']))
+            or (message_policy=='idle-aware' and r['flush_priority'])):
+            raise RuntimeError('message diagnostics mismatch')
+        row.update(message_policy=message_policy,**{k:r[k] for k in reasons},
+                   residence_mean_ns=ratio(r['residence_sum_ns'],m) if prof else '',
+                   residence_max_ns=r['residence_max_ns'] if prof and m else '')
     for k in FIELDS: row.setdefault(k,'')
     workers=[]
     if prof:

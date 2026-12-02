@@ -162,6 +162,14 @@ namespace astar {
                 out.stats.pruned += x.pruned;
                 out.stats.remote += x.remote;
                 out.stats.remote_batches += x.remote_batches;
+                out.stats.flush_capacity += x.flush_capacity;
+                out.stats.flush_periodic += x.flush_periodic;
+                out.stats.flush_sender_idle += x.flush_sender_idle;
+                out.stats.flush_receiver_idle += x.flush_receiver_idle;
+                out.stats.flush_priority += x.flush_priority;
+                out.stats.residence_sum_ns += x.residence_sum_ns;
+                out.stats.residence_max_ns = std::max(out.stats.residence_max_ns, x.residence_max_ns);
+                out.stats.residence_messages += x.residence_messages;
                 out.stats.inbox_received += x.inbox_received;
                 out.stats.assigned += x.assigned;
                 out.stats.wait_ms += x.wait_ms;
@@ -464,7 +472,11 @@ namespace astar {
             double g;
         };
 
+        enum class FlushReason { capacity, periodic, sender_idle, receiver_idle, priority };
+        // Advisory only: INF denotes idle/not started; finite is last selected f.
+        struct alignas(64) FrontierHint { std::atomic<double> f{INF}; };
         struct Owner {
+            FrontierHint hint;
             Mutex inbox_lock;
             Condition inbox_cv;
             std::deque<Message> inbox;
@@ -563,6 +575,18 @@ namespace astar {
                 touched.reserve(c.config.threads);
                 std::vector<uint8_t> ever_touched(c.config.threads, 0);
                 int expanded_since_flush = 0;
+                const bool adaptive = c.config.message_policy != MessagePolicy::fixed;
+                const bool priority = c.config.message_policy == MessagePolicy::priority_aware;
+                struct Residence { double sum=0, first=0; };
+                std::vector<Residence> residence;
+                Clock::time_point residence_origin{};
+                if constexpr (Profile) {
+                    residence.resize(c.config.threads);
+                    residence_origin = Clock::now();
+                }
+                auto now_ns = [&]() {
+                    return std::chrono::duration<double, std::nano>(Clock::now()-residence_origin).count();
+                };
 
                 if constexpr (Profile) p.leave(Block::other);
                 // Unregistered children stay owner-private while the active parent
@@ -578,18 +602,34 @@ namespace astar {
                         pending_registration = 0;
                     }
                 };
-                auto flush = [&](int dst) {
+                auto flush = [&](int dst, FlushReason reason) {
                     if (outbox[dst].empty()) {
                         return;
                     }
                     register_pending();
                     ++ stats.remote_batches;
+                    switch (reason) {
+                        case FlushReason::capacity: ++stats.flush_capacity; break;
+                        case FlushReason::periodic: ++stats.flush_periodic; break;
+                        case FlushReason::sender_idle: ++stats.flush_sender_idle; break;
+                        case FlushReason::receiver_idle: ++stats.flush_receiver_idle; break;
+                        case FlushReason::priority: ++stats.flush_priority; break;
+                    }
+                    if constexpr (Profile) {
+                        const auto n = outbox[dst].size();
+                        const double now = now_ns();
+                        // Enqueue to publication attempt; excludes destination lock wait.
+                        stats.residence_sum_ns += std::max(0.0, now*n-residence[dst].sum);
+                        stats.residence_max_ns = std::max(stats.residence_max_ns, now-residence[dst].first);
+                        stats.residence_messages += n;
+                        residence[dst] = {};
+                    }
                     c.send_batch(dst, outbox[dst], p);
                     outbox[dst].clear();
                 };
-                auto flush_all = [&]() {
+                auto flush_all = [&](FlushReason reason) {
                     for (int dst : touched) {
-                        flush(dst);
+                        flush(dst, reason);
                     }
                     expanded_since_flush = 0;
                 };
@@ -644,6 +684,7 @@ namespace astar {
                         Phase<Profile> phase(p, Block::expand);
                         Entry e = measured<Profile>(p, Block::heap, [&] { Entry entry = own.open.top(); own.open.pop(); return entry; });
 
+                        if (adaptive) own.hint.f.store(e.f, std::memory_order_relaxed);
                         auto it = measured<Profile>(p, Block::state, [&] { return own.table.find(e.v); });
                         if (it == own.table.end() || e.g > it->second.g + EPS) {
                             ++stats.stale;
@@ -698,9 +739,18 @@ namespace astar {
                                 }
                                 // Reserve a credit now (baseline) or before publication/parent retirement.
                                 register_child();
+                                if constexpr (Profile) {
+                                    double now = now_ns();
+                                    if (buffer.empty()) residence[dst].first = now;
+                                    residence[dst].sum += now;
+                                }
                                 buffer.push_back({edge.to, e.v, ng});
                                 if (int(buffer.size()) >= c.config.batch) {
-                                    flush(dst);
+                                    flush(dst, FlushReason::capacity);
+                                } else if (adaptive) {
+                                    const double hint = c.workers[dst]->hint.f.load(std::memory_order_relaxed);
+                                    if (hint == INF) flush(dst, FlushReason::receiver_idle);
+                                    else if (priority && nf + EPS < hint) flush(dst, FlushReason::priority);
                                 }
                             }
                         }
@@ -709,7 +759,7 @@ namespace astar {
                         // Periodically flush persistent sender-side buffers so receivers
                         // are not starved; all buffered messages already own credits.
                         if (++expanded_since_flush >= c.config.flush_interval) {
-                            flush_all();
+                            flush_all(FlushReason::periodic);
                         }
                         c.finish(p, stats);
                         continue;
@@ -718,7 +768,8 @@ namespace astar {
                     // ---- 3. Idle: flush and wait on own inbox ----
                     // Flush any remaining sender-side buffers before becoming idle.
                     // All buffered work was already counted, so done cannot race this.
-                    flush_all();
+                    if (adaptive) own.hint.f.store(INF, std::memory_order_relaxed);
+                    flush_all(FlushReason::sender_idle);
 
                     // A completely idle owner waits only on its OWN inbox mutex/CV.
                     // No global scheduler mutex is acquired on the hot path.
@@ -792,6 +843,11 @@ namespace astar {
             result.stats.credit_registered + 1 != result.stats.credit_retired ||
             result.stats.remote != result.stats.inbox_received) {
             throw std::runtime_error("HDA work credit conservation failure");
+        }
+        if (result.stats.remote_batches != result.stats.flush_capacity + result.stats.flush_periodic +
+            result.stats.flush_sender_idle + result.stats.flush_receiver_idle + result.stats.flush_priority ||
+            (Profile && result.stats.residence_messages != result.stats.remote)) {
+            throw std::runtime_error("HDA message diagnostics conservation failure");
         }
         end_heuristic_profile(result.stats);
         if constexpr (Profile) {

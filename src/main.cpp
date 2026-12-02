@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
             if (key == "--help" || key == "-h") {
                 std::cout << "Usage: parallel_astar --algorithm dijkstra|sequential|bidirectional|bidir_parallel|shared|hda|bidir_hda "
                              "[--grid N --seed N --density D | --nodes nodes.csv --edges edges.csv] "
-                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1 --profile-workflow 0|1 --credit-policy baseline|batch-register|batch-retire|batch-all]\n";
+                             "--start S --goal T [--threads P --hash POLICY --tile N --batch N --verify 1 --profile-heuristic 0|1 --profile-workflow 0|1 --credit-policy baseline|batch-register|batch-retire|batch-all --message-policy fixed|idle-aware|priority-aware --flush-interval N]\n";
                 return 0;
             }
             if (key.rfind("--", 0) != 0 || i + 1 >= argc) {
@@ -93,6 +93,14 @@ int main(int argc, char** argv) {
         else throw std::runtime_error("unknown credit policy");
         if (algorithm != "hda" && credit_policy != "baseline")
             throw std::runtime_error("non-baseline credit policy requires hda");
+
+        const auto message_policy = get("message-policy", "fixed");
+        if (message_policy == "fixed") cfg.message_policy = astar::MessagePolicy::fixed;
+        else if (message_policy == "idle-aware") cfg.message_policy = astar::MessagePolicy::idle_aware;
+        else if (message_policy == "priority-aware") cfg.message_policy = astar::MessagePolicy::priority_aware;
+        else throw std::runtime_error("unknown message policy");
+        if (algorithm != "hda" && message_policy != "fixed")
+            throw std::runtime_error("adaptive message policy requires hda");
 
         // Time every heuristic() call. Measure the timer's own cost first so it
         // can be subtracted (an empty timed region costs this much per call).
@@ -250,7 +258,16 @@ int main(int argc, char** argv) {
                       << ",\"credit_retire_ops\":" << r.stats.credit_retire_ops
                       << ",\"credit_atomic_ops\":" << r.stats.credit_register_ops + r.stats.credit_retire_ops
                       << ",\"credit_registered\":" << r.stats.credit_registered
-                      << ",\"credit_retired\":" << r.stats.credit_retired;
+                      << ",\"credit_retired\":" << r.stats.credit_retired
+                      << ",\"message_policy\":\"" << message_policy << "\""
+                      << ",\"flush_capacity\":" << r.stats.flush_capacity
+                      << ",\"flush_periodic\":" << r.stats.flush_periodic
+                      << ",\"flush_sender_idle\":" << r.stats.flush_sender_idle
+                      << ",\"flush_receiver_idle\":" << r.stats.flush_receiver_idle
+                      << ",\"flush_priority\":" << r.stats.flush_priority
+                      << ",\"residence_messages\":" << r.stats.residence_messages
+                      << ",\"residence_sum_ns\":" << json_number(r.stats.residence_sum_ns)
+                      << ",\"residence_max_ns\":" << json_number(r.stats.residence_max_ns);
         }
         if (cfg.profile_workflow) {
             std::cout << ",\"workflow_setup_ms\":" << json_number(r.workflow_setup_ms)
