@@ -1,11 +1,20 @@
-# Parallel A* Research Framework v1.0
+# Parallel A* Research Framework — final evaluation
 
-**C++17 + POSIX Threads + Python standard library** | 四種最短路徑搜尋 | Grid + Hsinchu OSM | 一鍵驗證、測試、分析與 SVG 圖表。
+**C++17 + POSIX Threads + Python standard library** | 七種搜尋模式與 HDA* 優化變體 | Grid + OSM | 一鍵驗證、測試、分析與 SVG 圖表。
 
 這是針對 NYCU 平行程式設計期末專題打造的 **from-scratch reference-inspired experiment framework**。演算法原理參考 Jinnai & Fukunaga (AAAI 2016) 的 Hash-Distributed A* / Abstract Zobrist 工作分配研究，但 **沒有複製該專案的程式碼，亦不聲稱重現原論文所有資料集與優化**。
 
 - Reference repository: https://github.com/jinnaiyuu/Hash-Distributed-Astar
 - Paper: https://jinnaiyuu.github.io/pdf/papers/AAAI-16%20Jinnai-Fukunaga.pdf
+
+## Final evaluation（建議正式量測使用）
+
+```bash
+./run_final.sh --sizes 32 --seeds 314 --max-grid-queries 2 --repeats 1 --threads 1 2 4 --out results/final_smoke
+./run_final.sh --out results/final_grid
+```
+
+同一 Release binary 比較原始演算法、BWCA、BWCA + Tuned Fixed、BWCA + PAMB；預設不插樁，每個 query/repeat 隨機化，全部由 Dijkstra 驗證。詳見 [Final benchmark protocol](docs/FINAL_BENCHMARK.md)。舊 runners 保留作為各階段的 ablation 工具。
 
 ## 1. 快速開始（Ubuntu / WSL2）
 
@@ -85,8 +94,11 @@ uv run --no-sync python tools/fetch_osm.py \
 | Bidirectional A* | `bidirectional` | 1, dual search direction | Two heuristics, safe lower-bound stop |
 | Shared-Queue A* | `shared` | Pthreads 1–128 | mutex-protected global heap, striped state records |
 | HDA* | `hda` | Pthreads 1–128 | owner-only records/open; per-owner inbox; atomic work credits |
+| Dijkstra | `dijkstra` | 1 | Reference shortest path |
+| Parallel Bidirectional A* | `bidir_parallel` | 2 | Dijkstra validated |
+| Bidirectional HDA* | `bidir_hda` | Pthreads 2–128 | Dijkstra validated |
 
-**Bidirectional HDA*** 和 Two-thread Bidirectional **尚未實作**，保留為 Potential Extension；目前 `bidirectional` 是單執行緒雙向搜尋。
+`bidirectional` 為單執行緒；BWCA 與 PAMB 僅支援單向 `hda`，預設仍使用 baseline/fixed。
 
 HDA* 支援五種分配策略：
 
@@ -115,7 +127,7 @@ HDA* 支援五種分配策略：
 ```text
 runs.csv                 # 每次搜尋；每次由 C++ 驗證 Dijkstra + returned path
 per_query_summary.csv    # 先在相同 query 的 repeats 中取 median，再計算相對比率
-summary.csv              # 跨 query 的 median（避免用 aggregate ratios 造成偏差）
+summary.csv              # 跨 query 的 mean（舊 runner 預設）或 `--aggregate median`
 manifest.json            # timestamp / arguments / platform / compiler / CSV SHA256
 experiment_config.json   # resume safety signature
 REPORT.md                # 自動生成的報告用統計表和解讀注意事項
@@ -163,7 +175,7 @@ ctest --test-dir build --output-on-failure
 ## 6. 進一步研究與效能界線
 
 - 第一版採 **incumbent-based pruning + global quiescence**。找到 goal 不會直接停止；所有 queued/active/inbox work 必須正確完成。這比論文中的低成本分散式終止偵測保守，不能直接宣稱等同作者的 termination protocol。
-- HDA* 依參考實作使用 async inbox，並加入 **persistent sender-side message batching**，可跨數次 Expansion 累積。每筆 Buffered Work 在建立時先登記 Outstanding Credit，達到 Batch Size、Flush Interval 或 Worker 即將 Idle 時才一次送出。這比每條邊送一個 Message 更接近參考實作的 Asynchronous Buffering。
+- HDA* 依參考實作使用 async inbox，並加入 **persistent sender-side message batching**，可跨數次 Expansion 累積。Baseline 每筆 Buffered Work 在建立時先登記 Outstanding Credit；BWCA 在安全發布／工作邊界批次登記，達到 Batch Size、Flush Interval 或 Worker 即將 Idle 時才一次送出。這比每條邊送一個 Message 更接近參考實作的 Asynchronous Buffering。
 - Thread creation / join **包含在 time_ms**；Graph CSV parsing、圖生成、Dijkstra verification **不計入**。對極短搜尋而言，Thread Startup 很可能主導結果。
 - WSL2 的 CPU Scheduling 會影響效能；最終需要在相同裸機／學校 HPC Linux 多核心環境重新實驗。
 - 不要只看 Speedup。仔細比較 CO、SO、LB、Expanded Nodes、Hash policies、Batch Size。

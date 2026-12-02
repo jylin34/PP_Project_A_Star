@@ -20,3 +20,6 @@
 
 # Windows attachment metadata
 *:Zone.Identifier
+
+/build-final/
+/build-tsan/
