@@ -1,0 +1,868 @@
+diff --git a/src/graph.cpp b/src/graph.cpp
+index 5a45c38..5fffa83 100644
+--- a/src/graph.cpp
++++ b/src/graph.cpp
+@@ -43,6 +43,7 @@ namespace astar {
+     }  // namespace
+ 
+     bool profile_heuristic = false;
++    bool profile_workflow = false;
+ 
+     HeuristicProfile& heuristic_profile() {
+         thread_local HeuristicProfile profile;
+diff --git a/src/main.cpp b/src/main.cpp
+index d71bb71..1cd2f09 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -106,8 +106,9 @@ int main(int argc, char** argv) {
+         // can be subtracted (an empty timed region costs this much per call).
+         astar::profile_heuristic = get("profile-heuristic", "0") != "0";
+         cfg.profile_workflow = get("profile-workflow", "0") != "0";
+-        if (cfg.profile_workflow && (algorithm != "hda" || astar::profile_heuristic)) {
+-            throw std::runtime_error("--profile-workflow requires hda and --profile-heuristic 0");
++        astar::profile_workflow = cfg.profile_workflow;
++        if (cfg.profile_workflow && astar::profile_heuristic) {
++            throw std::runtime_error("--profile-workflow requires --profile-heuristic 0");
+         }
+         double timer_overhead_ns = 0;
+         if (astar::profile_heuristic) {
+diff --git a/src/parallel.cpp b/src/parallel.cpp
+index 7e6294d..7102d59 100644
+--- a/src/parallel.cpp
++++ b/src/parallel.cpp
+@@ -57,6 +57,26 @@ namespace astar {
+             ~ProfileLock() { m.unlock(); }
+         };
+ 
++        // Runtime-profiled lock for the non-HDA variants (null profile = plain lock).
++        struct RtLock {
++            Mutex& m;
++            RtLock(Mutex& mutex, WorkerProfile* p) : m(mutex) { timed(p, Block::lock_wait, [&] { m.lock(); }); }
++            ~RtLock() { m.unlock(); }
++        };
++
++        std::vector<WorkerProfile> make_profiles(int n) {
++            return profile_workflow ? std::vector<WorkerProfile>(n) : std::vector<WorkerProfile>{};
++        }
++
++        void store_profiles(SearchResult& r, std::vector<WorkerProfile>& prof, Clock::time_point begin,
++                            Clock::time_point parallel_begin, Clock::time_point parallel_end) {
++            if (prof.empty()) return;
++            r.workflow_workers = std::move(prof);
++            r.workflow_setup_ms = ms(parallel_begin - begin);
++            r.workflow_parallel_ms = ms(parallel_end - parallel_begin);
++            r.workflow_finalize_ms = ms(Clock::now() - parallel_end);
++        }
++
+         struct Condition {
+             pthread_cond_t v{};
+ 
+@@ -259,7 +279,7 @@ namespace astar {
+ 
+     SearchResult shared_queue(const Graph& graph, Vertex s, Vertex t, const Config& config) {
+         check_config(graph, s, t, config);
+-        const auto begin = Clock::now();
++        auto begin = Clock::now();
+         begin_heuristic_profile();
+         SearchResult result;
+ 
+@@ -286,29 +306,34 @@ namespace astar {
+             std::vector<std::unique_ptr<Mutex>> stripe;
+             std::atomic<double> incumbent{INF};
+             std::vector<SearchStats> counters;
++            std::vector<WorkerProfile> profiles;
+ 
+             explicit Context(const Graph& g, Vertex t, const Config& c)
+-                : graph(g), goal(t), prune(c.prune), state(g.size()), counters(c.threads) {
++                : graph(g), goal(t), prune(c.prune), state(g.size()), counters(c.threads),
++                  profiles(make_profiles(c.threads)) {
+                 stripe.reserve(4096);
+                 for (int i = 0; i < 4096; ++i) {
+                     stripe.emplace_back(std::make_unique<Mutex>());
+                 }
+             }
+ 
+-            void add(Entry e) {
+-                Lock l(scheduler);
++            void add(Entry e, WorkerProfile* P) {
++                RtLock l(scheduler, P);
++                Scope scope(P, Block::heap);
+                 open.push(e);
+                 ++pending;
+                 cv.one();
+             }
+ 
+-            void finish() {
+-                Lock l(scheduler);
++            void finish(WorkerProfile* P) {
++                RtLock l(scheduler, P);
++                Scope scope(P, Block::credit);
+                 if (--pending == 0) {
+                     cv.all();
+                 }
+             }
+         } ctx(graph, t, config);
++        begin = Clock::now();  // exclude O(V) state allocation from timing
+ 
+         ctx.state[s].g = 0;
+         ctx.open.push({graph.heuristic(s, t), 0, s});
+@@ -321,21 +346,24 @@ namespace astar {
+                 auto& self = *static_cast<Worker*>(ptr);
+                 auto& c = *self.c;
+                 auto& stats = c.counters[self.id];
++                WorkerProfile* P = c.profiles.empty() ? nullptr : &c.profiles[self.id];
++                if (P) P->begin();
+                 begin_heuristic_profile();
+ 
+                 while (true) {
+                     // Pop one entry from the shared queue.
+                     Entry e{};
+                     {
+-                        Lock l(c.scheduler);
++                        RtLock l(c.scheduler, P);
+                         while (c.open.empty() && c.pending > 0) {
+                             auto before = Clock::now();
+-                            c.cv.wait(c.scheduler);
++                            timed(P, Block::idle, [&] { c.cv.wait(c.scheduler); });
+                             stats.wait_ms += ms(Clock::now() - before);
+                         }
+                         if (c.pending == 0) {
+                             break;
+                         }
++                        Scope scope(P, Block::heap);
+                         e = c.open.top();
+                         c.open.pop();
+                         ++stats.assigned;
+@@ -343,31 +371,33 @@ namespace astar {
+ 
+                     double best;
+                     {
+-                        Lock l(*c.stripe[e.v % 4096]);
+-                        best = c.state[e.v].g;
++                        RtLock l(*c.stripe[e.v % 4096], P);
++                        best = timed(P, Block::state, [&] { return c.state[e.v].g; });
+                     }
+                     if (e.g > best + EPS) {
+                         ++stats.stale;
+-                        c.finish();
++                        c.finish(P);
+                         continue;
+                     }
+                     if (c.prune && e.f >= c.incumbent.load(std::memory_order_relaxed) - EPS) {
+                         ++stats.pruned;
+-                        c.finish();
++                        c.finish(P);
+                         continue;
+                     }
+                     if (e.v == c.goal) {
+                         update_min(c.incumbent, e.g);
+-                        c.finish();
++                        c.finish(P);
+                         continue;
+                     }
+ 
+                     // Expand.
+                     ++stats.expanded;
++                    {
++                    Scope expand(P, Block::expand);
+                     for (const auto& edge : c.graph.adj[e.v]) {
+                         ++stats.generated;
+                         double ng = e.g + edge.cost;
+-                        double nf = ng + c.graph.heuristic(edge.to, c.goal);
++                        double nf = ng + timed(P, Block::heuristic, [&] { return c.graph.heuristic(edge.to, c.goal); });
+                         if (c.prune && nf >= c.incumbent.load(std::memory_order_relaxed) - EPS) {
+                             ++stats.pruned;
+                             continue;
+@@ -375,7 +405,8 @@ namespace astar {
+ 
+                         bool improved = false;
+                         {
+-                            Lock l(*c.stripe[edge.to % 4096]);
++                            RtLock l(*c.stripe[edge.to % 4096], P);
++                            Scope st(P, Block::state);
+                             State& rec = c.state[edge.to];
+                             if (ng + EPS < rec.g) {
+                                 rec = {ng, e.v};
+@@ -387,11 +418,13 @@ namespace astar {
+                             if (edge.to == c.goal) {
+                                 update_min(c.incumbent, ng);
+                             }
+-                            c.add({nf, ng, edge.to});
++                            c.add({nf, ng, edge.to}, P);
+                         }
+                     }
+-                    c.finish();  // all generated work registered before current work completes
++                    }
++                    c.finish(P);  // all generated work registered before current work completes
+                 }
++                if (P) P->end();
+                 end_heuristic_profile(stats);
+                 return nullptr;
+             }
+@@ -404,6 +437,7 @@ namespace astar {
+         }
+ 
+         std::vector<pthread_t> threads(config.threads);
++        const auto parallel_begin = Clock::now();
+         for (int i = 0; i < config.threads; ++i) {
+             if (int err = pthread_create(&threads[i], nullptr, Worker::run, &workers[i])) {
+                 throw std::runtime_error("pthread_create failed: " + std::to_string(err));
+@@ -412,6 +446,7 @@ namespace astar {
+         for (auto& thread : threads) {
+             pthread_join(thread, nullptr);
+         }
++        const auto parallel_end = Clock::now();
+ 
+         // Reconstruct path.
+         auto& destination = ctx.state[t];
+@@ -440,6 +475,7 @@ namespace astar {
+         aggregate(result, ctx.counters);
+         end_heuristic_profile(result.stats);
+         result.time_ms = ms(Clock::now() - begin);
++        store_profiles(result, ctx.profiles, begin, parallel_begin, parallel_end);
+         return result;
+     }
+ 
+@@ -893,7 +929,7 @@ namespace astar {
+         if (s >= graph.size() || t >= graph.size()) {
+             throw std::runtime_error("start or goal outside graph");
+         }
+-        const auto begin = Clock::now();
++        auto begin = Clock::now();
+         begin_heuristic_profile();
+         SearchResult result;
+ 
+@@ -930,11 +966,13 @@ namespace astar {
+             Vertex meeting = NONE;   // guarded by best_lock
+             std::atomic<double> bound{INF};  // latest U, for lock-free reads
+             std::atomic<bool> stop{false};
++            std::vector<WorkerProfile> profiles;
+ 
+-            Shared(const Graph& g) : graph(g), forward(g.size()), backward(g.size()) {}
++            Shared(const Graph& g) : graph(g), forward(g.size()), backward(g.size()), profiles(make_profiles(2)) {}
+ 
+             // `mine` has just been stored into own.g[v]; check if the other side reached v.
+-            void meet(Vertex v, double mine, const Side& other) {
++            void meet(Vertex v, double mine, const Side& other, WorkerProfile* P) {
++                Scope scope(P, Block::meet);
+                 double theirs = other.g[v].load();
+                 if (!std::isfinite(theirs)) {
+                     return;
+@@ -943,7 +981,7 @@ namespace astar {
+                 if (cand + EPS >= bound.load(std::memory_order_relaxed)) {
+                     return;
+                 }
+-                Lock l(best_lock);
++                RtLock l(best_lock, P);
+                 if (cand + EPS < U) {
+                     U = cand;
+                     meeting = v;
+@@ -951,6 +989,7 @@ namespace astar {
+                 }
+             }
+         } shared(graph);
++        begin = Clock::now();  // exclude O(V) state allocation from timing
+ 
+         shared.forward.g[s].store(0);
+         shared.backward.g[t].store(0);
+@@ -970,15 +1009,20 @@ namespace astar {
+                 const auto& adjacency = self.is_forward ? sh.graph.adj : sh.graph.reverse;
+                 const Vertex destination = self.destination;  // forward -> goal, backward -> start
+                 auto& stats = own.stats;
++                WorkerProfile* P = sh.profiles.empty() ? nullptr : &sh.profiles[self.is_forward ? 0 : 1];
++                if (P) P->begin();
+                 begin_heuristic_profile();
+ 
+                 while (!sh.stop.load(std::memory_order_relaxed)) {
+                     // Drop stale entries so top() is a valid lower bound.
++                    {
++                    Scope scope(P, Block::heap);
+                     while (!own.open.empty() &&
+                            own.open.top().g > own.g[own.open.top().v].load(std::memory_order_relaxed) + EPS) {
+                         own.open.pop();
+                         ++stats.stale;
+                     }
++                    }
+ 
+                     // This direction is exhausted, or cannot improve U anymore: stop both.
+                     if (own.open.empty() ||
+@@ -987,24 +1031,30 @@ namespace astar {
+                         break;
+                     }
+ 
+-                    Entry e = own.open.top();
+-                    own.open.pop();
+-                    sh.meet(e.v, e.g, other);
++                    Entry e = timed(P, Block::heap, [&] { Entry x = own.open.top(); own.open.pop(); return x; });
++                    sh.meet(e.v, e.g, other, P);
+ 
+                     ++stats.expanded;
++                    Scope expand(P, Block::expand);
+                     for (const auto& edge : adjacency[e.v]) {
+                         ++stats.generated;
+                         double ng = e.g + edge.cost;
+                         // Only this thread writes own.g, so a relaxed read is enough here.
+-                        if (ng + EPS < own.g[edge.to].load(std::memory_order_relaxed)) {
++                        bool better = timed(P, Block::state, [&] {
++                            if (!(ng + EPS < own.g[edge.to].load(std::memory_order_relaxed))) return false;
+                             own.g[edge.to].store(ng);  // seq_cst, pairs with load in meet()
+                             own.parent[edge.to] = e.v;
++                            return true;
++                        });
++                        if (better) {
+                             ++stats.improved;
+-                            own.open.push({ng + sh.graph.heuristic(edge.to, destination), ng, edge.to});
+-                            sh.meet(edge.to, ng, other);
++                            double h = timed(P, Block::heuristic, [&] { return sh.graph.heuristic(edge.to, destination); });
++                            timed(P, Block::heap, [&] { own.open.push({ng + h, ng, edge.to}); });
++                            sh.meet(edge.to, ng, other, P);
+                         }
+                     }
+                 }
++                if (P) P->end();
+                 end_heuristic_profile(stats);
+                 return nullptr;
+             }
+@@ -1012,6 +1062,7 @@ namespace astar {
+ 
+         Worker workers[2] = {{&shared, true, t}, {&shared, false, s}};
+         pthread_t threads[2];
++        const auto parallel_begin = Clock::now();
+         for (int i = 0; i < 2; ++i) {
+             if (int err = pthread_create(&threads[i], nullptr, Worker::run, &workers[i])) {
+                 throw std::runtime_error("pthread_create failed: " + std::to_string(err));
+@@ -1020,6 +1071,7 @@ namespace astar {
+         for (auto& thread : threads) {
+             pthread_join(thread, nullptr);
+         }
++        const auto parallel_end = Clock::now();
+ 
+         build_bidirectional_path(graph, s, t, shared.meeting, shared.forward.parent, shared.backward.parent, result);
+ 
+@@ -1028,6 +1080,7 @@ namespace astar {
+         result.stats.backward_expanded = shared.backward.stats.expanded;
+         end_heuristic_profile(result.stats);
+         result.time_ms = ms(Clock::now() - begin);
++        store_profiles(result, shared.profiles, begin, parallel_begin, parallel_end);
+         return result;
+     }
+ 
+@@ -1054,7 +1107,7 @@ namespace astar {
+         if (config.threads < 2) {
+             throw std::runtime_error("bidir_hda needs at least 2 threads");
+         }
+-        const auto begin = Clock::now();
++        auto begin = Clock::now();
+         begin_heuristic_profile();
+         SearchResult result;
+ 
+@@ -1112,11 +1165,12 @@ namespace astar {
+             double U = INF;                  // guarded by best_lock
+             Vertex meeting = NONE;           // guarded by best_lock
+             std::atomic<double> bound{INF};  // latest U, for lock-free reads
++            std::vector<WorkerProfile> profiles;
+ 
+             Context(const Graph& g, Vertex s, Vertex t, const Config& c, int nf, int nb)
+                 : graph(g), config(c),
+                   forward(g.size(), c, nf, 0, t), backward(g.size(), c, nb, nf, s),
+-                  counters(c.threads) {
++                  counters(c.threads), profiles(make_profiles(c.threads)) {
+                 for (int i = 0; i < c.threads; ++i) {
+                     workers.emplace_back(std::make_unique<Owner>());
+                 }
+@@ -1125,7 +1179,8 @@ namespace astar {
+             Direction& side(bool is_forward) { return is_forward ? forward : backward; }
+ 
+             // `mine` has just been stored into own.g[v]; check if the other side reached v.
+-            void meet(Vertex v, double mine, const Direction& other) {
++            void meet(Vertex v, double mine, const Direction& other, WorkerProfile* P) {
++                Scope scope(P, Block::meet);
+                 double theirs = other.g[v].load();
+                 if (!std::isfinite(theirs)) {
+                     return;
+@@ -1134,7 +1189,7 @@ namespace astar {
+                 if (cand + EPS >= bound.load(std::memory_order_relaxed)) {
+                     return;
+                 }
+-                Lock l(best_lock);
++                RtLock l(best_lock, P);
+                 if (cand + EPS < U) {
+                     U = cand;
+                     meeting = v;
+@@ -1142,12 +1197,13 @@ namespace astar {
+                 }
+             }
+ 
+-            void send_batch(int target, const std::vector<Message>& batch) {
++            void send_batch(int target, const std::vector<Message>& batch, WorkerProfile* P) {
+                 if (batch.empty()) {
+                     return;
+                 }
++                Scope scope(P, Block::send);
+                 Owner& dest = *workers[target];
+-                Lock guard(dest.inbox_lock);
++                RtLock guard(dest.inbox_lock, P);
+                 for (const auto& msg : batch) {
+                     dest.inbox.push_back(msg);
+                 }
+@@ -1156,20 +1212,22 @@ namespace astar {
+ 
+             // One unit of work of direction `d` is complete. When a direction runs
+             // out of work, the whole search is finished.
+-            void finish(Direction& d, uint64_t n = 1) {
+-                uint64_t old = d.outstanding.fetch_sub(n, std::memory_order_acq_rel);
++            void finish(Direction& d, WorkerProfile* P, uint64_t n = 1) {
++                uint64_t old = timed(P, Block::credit, [&] { return d.outstanding.fetch_sub(n, std::memory_order_acq_rel); });
+                 if (old < n) {
+                     std::abort();
+                 }
+                 if (old == n) {
++                    Scope scope(P, Block::wake);
+                     done.store(true, std::memory_order_release);
+                     for (auto& w : workers) {
+-                        Lock guard(w->inbox_lock);
++                        RtLock guard(w->inbox_lock, P);
+                         w->inbox_cv.all();
+                     }
+                 }
+             }
+         } ctx(graph, s, t, config, forward_threads, backward_threads);
++        begin = Clock::now();  // exclude O(V) state allocation from timing
+ 
+         // Seed both directions.
+         ctx.forward.g[s].store(0);
+@@ -1199,6 +1257,8 @@ namespace astar {
+                 const bool prune = c.config.prune;
+                 Owner& own = *c.workers[self.id];
+                 SearchStats& stats = c.counters[self.id];
++                WorkerProfile* P = c.profiles.empty() ? nullptr : &c.profiles[self.id];
++                if (P) P->begin();
+                 begin_heuristic_profile();
+ 
+                 auto pruned = [&](double f) {
+@@ -1206,13 +1266,17 @@ namespace astar {
+                 };
+                 // Owner-only update of g/parent; returns true when the path improved.
+                 auto relax = [&](Vertex v, Vertex parent, double ng) {
+-                    if (!(ng + EPS < d.g[v].load(std::memory_order_relaxed))) {
+-                        return false;
+-                    }
+-                    d.g[v].store(ng);  // seq_cst, pairs with the load in meet()
+-                    d.parent[v] = parent;
++                    bool better = timed(P, Block::state, [&] {
++                        if (!(ng + EPS < d.g[v].load(std::memory_order_relaxed))) {
++                            return false;
++                        }
++                        d.g[v].store(ng);  // seq_cst, pairs with the load in meet()
++                        d.parent[v] = parent;
++                        return true;
++                    });
++                    if (!better) return false;
+                     ++stats.improved;
+-                    c.meet(v, ng, other);
++                    c.meet(v, ng, other, P);
+                     return true;
+                 };
+ 
+@@ -1226,7 +1290,7 @@ namespace astar {
+                         return;
+                     }
+                     ++stats.remote_batches;
+-                    c.send_batch(d.base + dst, outbox[dst]);
++                    c.send_batch(d.base + dst, outbox[dst], P);
+                     outbox[dst].clear();
+                 };
+                 auto flush_all = [&]() {
+@@ -1240,7 +1304,8 @@ namespace astar {
+                     // ---- 1. Drain a bounded batch from the inbox ----
+                     std::vector<Message> received;
+                     {
+-                        Lock lock(own.inbox_lock);
++                        Scope scope(P, Block::inbox);
++                        RtLock lock(own.inbox_lock, P);
+                         int n = std::min(int(own.inbox.size()), c.config.batch);
+                         received.reserve(n);
+                         for (int i = 0; i < n; ++i) {
+@@ -1252,81 +1317,86 @@ namespace astar {
+                         ++stats.inbox_received;
+                         ++stats.assigned;
+                         if (relax(msg.v, msg.parent, msg.g)) {
+-                            double f = msg.g + c.graph.heuristic(msg.v, d.destination);
++                            double f = msg.g + timed(P, Block::heuristic, [&] { return c.graph.heuristic(msg.v, d.destination); });
+                             if (!pruned(f)) {
+-                                own.open.push({f, msg.g, msg.v});  // credit moves to the heap entry
++                                timed(P, Block::heap, [&] { own.open.push({f, msg.g, msg.v}); });  // credit moves to the heap entry
+                                 continue;
+                             }
+                             ++stats.pruned;
+                         } else {
+                             ++stats.stale;
+                         }
+-                        c.finish(d);
++                        c.finish(d, P);
+                     }
+ 
+                     // ---- 2. Expand one node from the local heap ----
+                     if (!own.open.empty()) {
+-                        Entry e = own.open.top();
+-                        own.open.pop();
+-                        if (e.g > d.g[e.v].load(std::memory_order_relaxed) + EPS) {
++                        Entry e = timed(P, Block::heap, [&] { Entry x = own.open.top(); own.open.pop(); return x; });
++                        if (timed(P, Block::state, [&] { return e.g > d.g[e.v].load(std::memory_order_relaxed) + EPS; })) {
+                             ++stats.stale;
+-                            c.finish(d);
++                            c.finish(d, P);
+                             continue;
+                         }
+                         if (pruned(e.f)) {
+                             ++stats.pruned;
+-                            c.finish(d);
++                            c.finish(d, P);
+                             continue;
+                         }
+ 
+                         ++stats.expanded;
++                        {
++                        Scope expand(P, Block::expand);
+                         for (const auto& edge : adjacency[e.v]) {
+                             ++stats.generated;
+                             double ng = e.g + edge.cost;
+-                            double nf = ng + c.graph.heuristic(edge.to, d.destination);
++                            double nf = ng + timed(P, Block::heuristic, [&] { return c.graph.heuristic(edge.to, d.destination); });
+                             if (pruned(nf)) {
+                                 ++stats.pruned;
+                                 continue;
+                             }
+-                            int dst = owner(c.graph, edge.to, d.config);
++                            int dst = timed(P, Block::hash, [&] { return owner(c.graph, edge.to, d.config); });
+                             if (dst == local_id) {
++                                Scope local(P, Block::local);
+                                 ++stats.assigned;
+                                 if (relax(edge.to, e.v, ng)) {
+-                                    d.outstanding.fetch_add(1, std::memory_order_acq_rel);
+-                                    own.open.push({nf, ng, edge.to});
++                                    timed(P, Block::credit, [&] { d.outstanding.fetch_add(1, std::memory_order_acq_rel); });
++                                    timed(P, Block::heap, [&] { own.open.push({nf, ng, edge.to}); });
+                                 }
+                             } else {
++                                Scope remote(P, Block::remote);
+                                 ++stats.remote;
+                                 if (!ever_touched[dst]) {
+                                     ever_touched[dst] = 1;
+                                     touched.push_back(dst);
+                                 }
+                                 // Credit taken before buffering, so the group cannot look idle.
+-                                d.outstanding.fetch_add(1, std::memory_order_acq_rel);
++                                timed(P, Block::credit, [&] { d.outstanding.fetch_add(1, std::memory_order_acq_rel); });
+                                 outbox[dst].push_back({edge.to, e.v, ng});
+                                 if (int(outbox[dst].size()) >= c.config.batch) {
+                                     flush(dst);
+                                 }
+                             }
+                         }
++                        }
+                         if (++expanded_since_flush >= c.config.flush_interval) {
+                             flush_all();
+                         }
+-                        c.finish(d);
++                        c.finish(d, P);
+                         continue;
+                     }
+ 
+                     // ---- 3. Idle: flush and wait on own inbox ----
+                     flush_all();
+                     {
+-                        Lock lock(own.inbox_lock);
++                        RtLock lock(own.inbox_lock, P);
+                         while (own.inbox.empty() && !c.done.load(std::memory_order_acquire)) {
+                             auto before = Clock::now();
+-                            own.inbox_cv.wait(own.inbox_lock);
++                            timed(P, Block::idle, [&] { own.inbox_cv.wait(own.inbox_lock); });
+                             stats.wait_ms += ms(Clock::now() - before);
+                         }
+                     }
+                 }
++                if (P) P->end();
+                 end_heuristic_profile(stats);
+                 return nullptr;
+             }
+@@ -1338,6 +1408,7 @@ namespace astar {
+             worker.push_back({&ctx, i, i < forward_threads});
+         }
+         std::vector<pthread_t> threads(config.threads);
++        const auto parallel_begin = Clock::now();
+         for (int i = 0; i < config.threads; ++i) {
+             if (int err = pthread_create(&threads[i], nullptr, Worker::run, &worker[i])) {
+                 throw std::runtime_error("pthread_create failed: " + std::to_string(err));
+@@ -1346,6 +1417,7 @@ namespace astar {
+         for (auto& thread : threads) {
+             pthread_join(thread, nullptr);
+         }
++        const auto parallel_end = Clock::now();
+ 
+         build_bidirectional_path(graph, s, t, ctx.meeting, ctx.forward.parent, ctx.backward.parent, result);
+ 
+@@ -1355,6 +1427,7 @@ namespace astar {
+         }
+         end_heuristic_profile(result.stats);
+         result.time_ms = ms(Clock::now() - begin);
++        store_profiles(result, ctx.profiles, begin, parallel_begin, parallel_end);
+         return result;
+     }
+ 
+diff --git a/src/search.cpp b/src/search.cpp
+index 9883202..e965da5 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -53,7 +53,24 @@ namespace astar {
+         
+         // 用在 V1 Bidirectional 的 case
+         // 如果 queue top() 的 g 比 state 紀錄的 best_g 還大，那代表已經找到更短的路，可以把這個 top() 直接刪掉 
+-        void drop_stale(Queue& q, const std::vector<State>& state, SearchStats& stats){
++        // Profiling: one worker profile for the calling thread (null = off).
++        struct Prof {
++            WorkerProfile w;
++            WorkerProfile* p = nullptr;
++            Clock::time_point loop_end{};
++            Prof() { if (profile_workflow) { p = &w; w.begin(); } }
++            void end_loop() { loop_end = Clock::now(); if (p) w.end(); }
++            void store(SearchResult& r, Clock::time_point start) {
++                if (!p) return;
++                r.workflow_setup_ms = std::chrono::duration<double, std::milli>(w.start - start).count();
++                r.workflow_parallel_ms = w.elapsed_ns / 1e6;
++                r.workflow_finalize_ms = std::chrono::duration<double, std::milli>(Clock::now() - loop_end).count();
++                r.workflow_workers = {w};
++            }
++        };
++
++        void drop_stale(Queue& q, const std::vector<State>& state, SearchStats& stats, WorkerProfile* P = nullptr){
++            Scope scope(P, Block::heap);
+             while(!q.empty() && q.top().g > state[q.top().v].g + EPS){
+                 q.pop();
+                 ++ stats.stale;
+@@ -66,17 +83,19 @@ namespace astar {
+         begin_heuristic_profile();
+         SearchResult r;
+         std::vector<State> state(g.size());
++        start = Clock::now();  // exclude O(V) state allocation from timing
++        Prof prof;
++        WorkerProfile* P = prof.p;
+         Queue q;
+         
+         state[s].g = 0;
+         q.push({g.heuristic(s, t), 0, s});
+         
+         while(!q.empty()){
+-            auto e = q.top();
+-            q.pop();
++            auto e = timed(P, Block::heap, [&]{ auto x = q.top(); q.pop(); return x; });
+ 
+             // 如果現在 pop 的這個點的距離 > 這個點紀錄的距離, pass
+-            if(e.g > state[e.v].g + EPS){
++            if(timed(P, Block::state, [&]{ return e.g > state[e.v].g + EPS; })){
+                 ++ r.stats.stale;
+                 continue;
+             }
+@@ -89,20 +108,28 @@ namespace astar {
+             }
+ 
+             ++ r.stats.expanded;
++            Scope expand(P, Block::expand);
+             
+             for(const auto& ed : g.adj[e.v]){
+                 ++ r.stats.generated;
+                 double ng = e.g + ed.cost;  // ed.cost: 這個邊的權重
+-                if(ng + EPS < state[ed.to].g){
++                bool better = timed(P, Block::state, [&]{
++                    if(!(ng + EPS < state[ed.to].g)) return false;
+                     state[ed.to] = {ng, e.v};
++                    return true;
++                });
++                if(better){
+                     ++ r.stats.improved;
+-                    q.push({ng + g.heuristic(ed.to, t), ng, ed.to});
++                    double h = timed(P, Block::heuristic, [&]{ return g.heuristic(ed.to, t); });
++                    timed(P, Block::heap, [&]{ q.push({ng + h, ng, ed.to}); });
+                 }
+             }
+         }
++        prof.end_loop();
+ 
+         if(r.found) r.path = path_to(state, s, t);
+         r.time_ms = elapsed(start);
++        prof.store(r, start);
+         end_heuristic_profile(r.stats);
+         r.stats.per_worker_expanded = {r.stats.expanded};
+         r.stats.per_worker_generated = {r.stats.generated};
+@@ -113,16 +140,18 @@ namespace astar {
+         auto start=Clock::now();
+         begin_heuristic_profile();
+         SearchResult r;std::vector<State> state(g.size());
++        start = Clock::now();  // exclude O(V) state allocation from timing
++        Prof prof;
++        WorkerProfile* P = prof.p;
+         Queue q;
+         
+         state[s].g = 0;
+         q.push({0, 0, s});
+         
+         while(!q.empty()){
+-            auto e = q.top();
+-            q.pop();
++            auto e = timed(P, Block::heap, [&]{ auto x = q.top(); q.pop(); return x; });
+ 
+-            if(e.g > state[e.v].g + EPS){
++            if(timed(P, Block::state, [&]{ return e.g > state[e.v].g + EPS; })){
+                 ++ r.stats.stale;
+                 continue;
+             }
+@@ -134,20 +163,27 @@ namespace astar {
+             }
+             
+             ++ r.stats.expanded;
++            Scope expand(P, Block::expand);
+             
+             for(const auto& ed : g.adj[e.v]){
+                 ++ r.stats.generated;
+                 double ng = e.g + ed.cost;
+-                if(ng + EPS < state[ed.to].g){
++                bool better = timed(P, Block::state, [&]{
++                    if(!(ng + EPS < state[ed.to].g)) return false;
+                     state[ed.to] = {ng, e.v};
++                    return true;
++                });
++                if(better){
+                     ++ r.stats.improved;
+-                    q.push({ng, ng, ed.to});
++                    timed(P, Block::heap, [&]{ q.push({ng, ng, ed.to}); });
+                 }
+             }
+         }
++        prof.end_loop();
+ 
+         if(r.found)r.path = path_to(state, s, t);
+         r.time_ms = elapsed(start);
++        prof.store(r, start);
+         end_heuristic_profile(r.stats);
+         r.stats.per_worker_expanded = {r.stats.expanded};
+         r.stats.per_worker_generated = {r.stats.generated};
+@@ -170,6 +206,9 @@ namespace astar {
+ 
+         // forware, backward
+         std::vector<State> fw(g.size()), bw(g.size());
++        start = Clock::now();  // exclude O(V) state allocation from timing
++        Prof prof;
++        WorkerProfile* P = prof.p;
+         Queue qf, qb;
+ 
+         fw[s].g = 0;
+@@ -183,6 +222,7 @@ namespace astar {
+ 
+         // 檢查 vertex v 是不是 fw bw 都走到了，如果是的話，就算出經過 v 的完整路徑長度
+         auto meet = [&](Vertex v){
++            Scope scope(P, Block::meet);
+             if(std::isfinite(fw[v].g) && std::isfinite(bw[v].g)){
+                 double cand = fw[v].g + bw[v].g;
+                 if(cand + EPS < U){
+@@ -193,8 +233,8 @@ namespace astar {
+         };
+ 
+         while(true){
+-            drop_stale(qf, fw, r.stats);
+-            drop_stale(qb, bw, r.stats);
++            drop_stale(qf, fw, r.stats, P);
++            drop_stale(qb, bw, r.stats, P);
+ 
+             if(qf.empty() || qb.empty())    break; // if no solution, a direction exhausted => unreachable
+             // Each frontier is a valid A* search. Once either lower bound reaches U,
+@@ -207,8 +247,7 @@ namespace astar {
+             const auto& adjacency = forward ? g.adj : g.reverse;
+             Vertex destination = forward ? t : s;
+             
+-            auto e = q.top();
+-            q.pop();
++            auto e = timed(P, Block::heap, [&]{ auto x = q.top(); q.pop(); return x; });
+             
+             meet(e.v);
+ 
+@@ -222,17 +261,24 @@ namespace astar {
+             if(forward) ++ nforward;
+             else        ++ nbackward;
+ 
++            Scope expand(P, Block::expand);
+             for(auto& ed : adjacency[e.v]) {
+                 ++ r.stats.generated;
+                 double ng = e.g + ed.cost;
+-                if(ng + EPS < here[ed.to].g) {
++                bool better = timed(P, Block::state, [&]{
++                    if(!(ng + EPS < here[ed.to].g)) return false;
+                     here[ed.to] = {ng,e.v};
++                    return true;
++                });
++                if(better) {
+                     ++ r.stats.improved;
+-                    q.push({ng + g.heuristic(ed.to, destination), ng, ed.to});
++                    double h = timed(P, Block::heuristic, [&]{ return g.heuristic(ed.to, destination); });
++                    timed(P, Block::heap, [&]{ q.push({ng + h, ng, ed.to}); });
+                     meet(ed.to);
+                 }
+             }
+         }
++        prof.end_loop();
+ 
+         if(meeting != NONE){
+             r.found = true;
+@@ -267,6 +313,7 @@ namespace astar {
+             }
+         }
+         r.time_ms = elapsed(start);
++        prof.store(r, start);
+         end_heuristic_profile(r.stats);
+         r.stats.forward_expanded = nforward;
+         r.stats.backward_expanded = nbackward;
+diff --git a/include/astar.hpp b/include/astar.hpp
+index beec641..e631ef3 100644
+--- a/include/astar.hpp
++++ b/include/astar.hpp
+@@ -86,6 +86,7 @@ using Vertex = uint32_t;
+         double ns = 0;
+     };
+     extern bool profile_heuristic;          // set once before searching
++    extern bool profile_workflow;           // per-block timing for every algorithm
+     HeuristicProfile& heuristic_profile();  // counters of the calling thread
+ 
+     // Call at the start of a search (in each thread that calls heuristic()).
+diff --git a/include/workflow_profile.hpp b/include/workflow_profile.hpp
+index 8479781..e0f0943 100644
+--- a/include/workflow_profile.hpp
++++ b/include/workflow_profile.hpp
+@@ -8,11 +8,11 @@ namespace astar {
+ // Exclusive elapsed worker time: nested scopes pause their parent. Only the
+ // profiled template instantiation reads the clock or updates counters.
+ enum class Block : unsigned { other, init, inbox, heap, state, expand, heuristic,
+-    hash, local, remote, send, lock_wait, credit, idle, wake, count };
++    hash, local, remote, send, lock_wait, credit, idle, wake, meet, count };
+ inline constexpr std::array<const char*, static_cast<unsigned>(Block::count)> block_names{
+     "other", "worker_init", "inbox", "heap", "state_table", "expansion", "heuristic",
+     "hash_owner", "local_successor", "remote_buffer", "send_batch", "mutex_wait",
+-    "credit_atomic", "idle_wait", "termination_wake"};
++    "credit_atomic", "idle_wait", "termination_wake", "meet_check"};
+ struct alignas(64) WorkerProfile {
+     using Clock = std::chrono::steady_clock;
+     std::array<uint64_t, block_names.size()> ns{}, calls{};
+@@ -40,4 +40,15 @@ template<bool Enabled, class F> decltype(auto) measured(WorkerProfile& p, Block
+     Phase<Enabled> scope(p,b);
+     return std::forward<F>(f)();
+ }
++// Runtime-optional variant for the non-HDA searches: a null profile disables it.
++struct Scope {
++    WorkerProfile* p;
++    Block previous{};
++    Scope(WorkerProfile* profile, Block b) : p(profile) { if (p) { previous = p->active; p->enter(b); } }
++    ~Scope() { if (p) p->leave(previous); }
++};
++template<class F> decltype(auto) timed(WorkerProfile* p, Block b, F&& f) {
++    Scope scope(p, b);
++    return std::forward<F>(f)();
++}
+ } // namespace astar
